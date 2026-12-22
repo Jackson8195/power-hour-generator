@@ -45,13 +45,17 @@ class Settings(BaseSettings):
 
     # Download settings
     max_concurrent_downloads: int = 3
-    default_video_quality: int = 720
+    default_video_quality: int = 1080
 
     # Power Hour defaults
     clip_duration: int = 60  # seconds per clip
     total_clips: int = 60   # clips per power hour
     transition_duration: float = 1.5  # seconds for transition
-    countdown_start: int = 55  # show countdown at this second
+    countdown_start: int = 55  # unused (the countdown is always the last 5s); kept for old configs
+
+    # Rendering
+    render_workers: int = 0  # clips encoded at once; 0 = automatic (3 on a GPU, 1 on the CPU)
+    render_cache_gb: float = 10.0  # finished clips kept so a re-render only redoes what changed
 
     model_config = {
         "env_file": str(BACKEND_DIR / ".env"),
@@ -67,6 +71,8 @@ class Settings(BaseSettings):
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         self.render_dir.mkdir(parents=True, exist_ok=True)
         self.changeover_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.previews_dir.mkdir(parents=True, exist_ok=True)
 
     @property
     def downloads_dir(self) -> Path:
@@ -87,6 +93,15 @@ class Settings(BaseSettings):
     @property
     def changeover_dir(self) -> Path:
         return self.media_dir / "changeover"
+
+    @property
+    def cache_dir(self) -> Path:
+        """Finished (normalized) clips, reused by later renders."""
+        return self.media_dir / "cache"
+
+    @property
+    def previews_dir(self) -> Path:
+        return self.media_dir / "previews"
 
 
 settings = Settings()

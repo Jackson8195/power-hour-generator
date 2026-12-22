@@ -13,8 +13,8 @@ from app.core.config import settings
 from app.core.version import APP_VERSION
 from app.core.database import init_db
 from app.core.recovery import recover_interrupted_jobs
-from app.core.storage import migrate_storage_layout
-from app.api import search, downloads, clips, projects, render, cast, auto_generate, changeover, ai_transitions, intro
+from app.core.storage import clear_temporary_media, migrate_storage_layout
+from app.api import search, downloads, clips, projects, render, cast, auto_generate, changeover, ai_transitions, intro, previews, remote
 
 logging.basicConfig(level=logging.INFO)
 # HTTP client request lines include full URLs, and YouTube Data API URLs carry the API key.
@@ -31,6 +31,7 @@ async def lifespan(app: FastAPI):
     await init_db()
     settings.ensure_dirs()
     await migrate_storage_layout()
+    clear_temporary_media()
     await recover_interrupted_jobs()
     logger.info(f"   Media dir: {settings.media_dir.resolve()}")
     logger.info(f"   Render dir: {settings.render_dir.resolve()}")
@@ -77,6 +78,8 @@ app.include_router(auto_generate.router)
 app.include_router(changeover.router)
 app.include_router(ai_transitions.router)
 app.include_router(intro.router)
+app.include_router(previews.router)
+app.include_router(remote.router)
 
 
 @app.get("/api/health")

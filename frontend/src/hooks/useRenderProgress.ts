@@ -13,11 +13,7 @@ export function useRenderProgress() {
   const start = useCallback(
     async (
       projectId: number,
-      options?: {
-        resolution?: string;
-        transition_type?: string;
-        include_countdown?: boolean;
-      }
+      options?: Parameters<typeof startRender>[1]
     ) => {
       setIsRendering(true);
 

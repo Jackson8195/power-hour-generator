@@ -3,7 +3,7 @@ import clsx from "clsx";
 import { FolderOpen, Plus, Sparkles, Tv } from "lucide-react";
 
 const TABS = [
-  { to: "/power-hours", label: "TAPES", icon: Tv },
+  { to: "/power-hours", label: "TAPES", icon: Tv, also: ["/remote"] },
   { to: "/works-in-progress", label: "WORK", icon: FolderOpen, also: ["/project/"] },
   { to: "/create", label: "NEW", icon: Plus },
   { to: "/auto-generate", label: "AI", icon: Sparkles },

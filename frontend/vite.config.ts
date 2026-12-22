@@ -15,6 +15,10 @@ export default defineConfig({
     // Listen on the LAN too, so a phone on the same Wi-Fi can open the dev server.
     host: true,
     proxy: {
+      "/api/remote/ws": {
+        target: "ws://localhost:8000",
+        ws: true,
+      },
       "/api": {
         target: "http://localhost:8000",
         changeOrigin: true,

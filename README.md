@@ -9,7 +9,10 @@ A local web application for creating Power Hour videos from music video clips, w
 - **Waveform-Guided Selection** — Review a preview player, waveform/equalizer bars, and highlighted recommended regions before trimming
 - **Flexible Clip Lengths** — Users choose the exact start/end range; clips do not have to be exactly 60 seconds
 - **Timeline Editing** — Arrange saved clips into the final Power Hour sequence
-- **Video Rendering** — FFmpeg-powered concatenation with transitions and countdown overlays
+- **Video Rendering** — FFmpeg-powered 1080p rendering with transitions, countdowns, on-screen titles, a halfway card and an ending card
+- **Previews** — See one join, or the first three minutes, before rendering the whole hour
+- **Party Modes** — "Guess it" shows "Guess the Song" and counts down to each title; house rules get their own cards
+- **Phone Remote** — Open `/remote` on a phone to control the tape playing on the big screen
 - **TV Casting** — Cast to Chromecast, AirPlay, or DLNA devices on your network
 - **Project Management** — Save, load, and share Power Hour playlists
 

@@ -14,7 +14,9 @@ from app.models.schemas import (
     ClipCommitRequest,
     ClipCreate,
     ClipDB,
+    ClipReplaceSource,
     ClipResponse,
+    ClipStatus,
     ClipUpdate,
 )
 from app.api.clip_utils import (
@@ -65,6 +67,7 @@ async def create_clip(
         source_artist=clip.source_artist,
         source_thumbnail=clip.source_thumbnail,
         youtube_id=clip.youtube_id,
+        kind=clip.kind,
     )
     db.add(db_clip)
     await db.flush()
@@ -88,7 +91,21 @@ async def update_clip(
     if update.position is not None:
         clip.position = update.position
 
+    if update.display_title is not None:
+        clip.display_title = " ".join(update.display_title.split())
+    if update.display_artist is not None:
+        clip.display_artist = " ".join(update.display_artist.split())
+
+    if update.kind is not None:
+        clip.kind = update.kind
+
     if update.start_time is not None or update.end_time is not None:
+        if clip.id in _trims_in_progress or (
+            update.expected_media is not None and update.expected_media != media_url_for_path(clip.file_path)
+        ):
+            raise HTTPException(
+                status_code=409, detail="This clip changed on another device. Showing its current version.",
+            )
         start = max(0.0, update.start_time if update.start_time is not None else clip.start_time)
         end = max(0.0, update.end_time if update.end_time is not None else clip.end_time)
         start, end = _clamp_range(clip, start, end)
@@ -118,6 +135,7 @@ async def get_clip_analysis(clip_id: int, db: AsyncSession = Depends(get_db)):
         suggested_end=float(analysis.get("suggested_end", clip.end_time or 0.0) or 0.0),
         waveform=analysis.get("waveform", []),
         highlights=analysis.get("highlights", []),
+        replayed=analysis.get("replayed", []),
     )
 
 
@@ -183,6 +201,31 @@ async def commit_selection(
     finally:
         _trims_in_progress.discard(clip.id)
 
+    await db.refresh(clip)
+    return serialize_clip(clip)
+
+
+@router.post("/{clip_id}/replace-source", response_model=ClipResponse)
+async def replace_source(clip_id: int, source: ClipReplaceSource, db: AsyncSession = Depends(get_db)):
+    """Put a different video in this clip's place (a sharper upload, a better version). The
+    caller then starts the download as for a new clip."""
+    clip = await db.get(ClipDB, clip_id)
+    if not clip:
+        raise HTTPException(status_code=404, detail="Clip not found")
+    if clip.status in (ClipStatus.DOWNLOADING, ClipStatus.ANALYZING) or clip.id in _trims_in_progress:
+        raise HTTPException(status_code=409, detail="This clip is still being processed. Try again in a moment.")
+    await release_source(db, clip.file_path, clip.id)
+    remove_clip_analysis(clip.id)
+    clip.youtube_id = source.youtube_id
+    clip.source_url = f"https://www.youtube.com/watch?v={source.youtube_id}"
+    clip.source_title, clip.source_artist = source.source_title, source.source_artist
+    clip.source_thumbnail = source.source_thumbnail
+    clip.kind = source.kind
+    clip.file_path, clip.duration, clip.start_time, clip.end_time = "", 0.0, 0.0, 0.0
+    clip.suggested_start = clip.bpm = clip.energy = clip.source_offset = None
+    clip.source_height, clip.display_title, clip.display_artist = 0, "", ""
+    clip.status, clip.error_message = ClipStatus.PENDING, ""
+    await db.flush()
     await db.refresh(clip)
     return serialize_clip(clip)
 

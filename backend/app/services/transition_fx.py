@@ -24,6 +24,8 @@ import tempfile
 from pathlib import Path
 
 from app.core.config import settings
+from app.core.proc import run_process
+from app.services.framing import Frame, detect_frame, fit_filter
 
 logger = logging.getLogger(__name__)
 
@@ -280,11 +282,8 @@ def _countdown_texts(label: str = "NEXT SHOT") -> dict[str, str]:
 
 
 async def _run_ffmpeg(cmd: list[str], cwd: str, label: str) -> None:
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=cwd
-    )
-    _, stderr = await proc.communicate()
-    if proc.returncode != 0:
+    returncode, _, stderr = await run_process(cmd, cwd=cwd)
+    if returncode != 0:
         tail = stderr.decode(errors="replace")
         logger.error("FFmpeg %s failed: %s", label, tail[-800:])
         raise RuntimeError(f"Failed to build {label}: {tail[-200:]}")
@@ -445,12 +444,15 @@ def _intro_font(text: str) -> tuple[Path | None, float]:
 def intro_filter(
     width: int, height: int, duration: float, fg: str, lines: list[str], subtitle: str,
     hit_at: float | None, sound: str = "", recorded: bool = False, char_width: float = 0.42,
-    font: bool = True,
+    font: bool = True, countdown: bool = True, stop_icon: bool = False, fade_out: bool = False,
+    subtitle_share: float = 0.07,
 ) -> str:
     """filter_complex for the intro: a VCR's blue screen. A soft blue glow drifts behind a
     left-aligned glowing title and tagline, the input label sits top-left and a small
     "FIRST UP 3·2·1" ticks bottom-right. Text comes from files in ffmpeg's cwd; ``lines`` and
-    ``subtitle`` are only measured here. ``hit_at`` None = no call word: the title holds."""
+    ``subtitle`` are only measured here. ``hit_at`` None = no call word: the title holds.
+    The other title cards (``build_title_card``) are the same screen without the ``countdown``;
+    ``stop_icon`` draws a ■ before the corner label and ``fade_out`` ends on black."""
     end = duration if hit_at is None else hit_at
     count_at = max(0.0, end - COUNTDOWN_SECONDS)
     font_opt = f":fontfile={INTRO_FONT_NAME}" if font else ""
@@ -468,12 +470,18 @@ def intro_filter(
         )
 
     head = fit(max(len(line) for line in lines), 0.245 if len(lines) == 1 else 0.2)
-    sub = fit(len(subtitle), 0.07) if subtitle else 0
+    sub = fit(len(subtitle), subtitle_share) if subtitle else 0
     line_h = int(head * 0.82)
     gap = int(height * 0.05)
     y = (height - line_h * len(lines) - (gap + sub if subtitle else 0)) // 2
     osd = int(height * 0.083)
-    glow_text = [text("osd.txt", osd, "white", int(width * 0.05), int(height * 0.07), 0, end, 0)]
+    osd_x, osd_y = int(width * 0.05), int(height * 0.07)
+    glow_text = []
+    if stop_icon:
+        side = int(osd * 0.56)
+        glow_text.append(f"drawbox=x={osd_x}:y={osd_y + int(osd * 0.02)}:w={side}:h={side}:color=white:t=fill")
+        osd_x += int(side * 1.5)
+    glow_text.append(text("osd.txt", osd, "white", osd_x, osd_y, 0, end, 0))
     for i in range(len(lines)):
         glow_text.append(text(f"headline_{i}.txt", head, fg, left, y + i * line_h, 0.5, end, 2.5))
     if subtitle:
@@ -484,8 +492,9 @@ def intro_filter(
     count_w = int(count * char_width)
     number_x = int(width * 0.934) - count_w
     label_x = number_x - count_w * (len(INTRO_COUNTDOWN_LABEL) + 2)
-    glow_text.append(text("corner_label.txt", count, "white", label_x, cy, count_at, end, 5))
-    for i in range(COUNTDOWN_SECONDS):
+    if countdown:
+        glow_text.append(text("corner_label.txt", count, "white", label_x, cy, count_at, end, 5))
+    for i in range(COUNTDOWN_SECONDS if countdown else 0):
         a = count_at + i
         # stops a hair early: between() is inclusive and two numbers must never overlap
         glow_text.append(text(
@@ -496,6 +505,8 @@ def intro_filter(
     finish = []
     if hit_at is not None:
         finish = [*_hit_word(hit_at, duration, width, height, fg, "h*0.47"), *_flash(hit_at, fg)]
+    if fade_out:
+        finish.append(f"fade=t=out:st={_f(max(0.0, duration - 1.2))}:d=1.2")
     shift = max(1, round(width / 640))
     graph = [
         # the glow is computed on a tiny frame and scaled up (a full-size geq is very slow)
@@ -510,7 +521,7 @@ def intro_filter(
         "[bg][lit]blend=all_mode=screen,"
         + ",".join([_scanlines(), "vignette=PI/5", *finish, "format=yuv420p"])
         + "[v]",
-        _aevalsrc(_ticks(count_at), duration, "a")
+        _aevalsrc(_ticks(count_at) if countdown else f"0.45*{_thump(0.5)}", duration, "a")
         if hit_at is None
         else _cue_audio("a", sound, hit_at, duration, count_at, False, 0 if recorded else None),
     ]
@@ -568,11 +579,41 @@ async def build_intro_card(
     return duration
 
 
+async def build_title_card(
+    output_path: str, title: str, subtitle: str = "", osd: str = INTRO_OSD, duration: float = 4.5,
+    resolution: str = "1920x1080", fade_out: bool = False, subtitle_share: float = 0.07,
+) -> float:
+    """A blue-screen card in the intro's style, no countdown: HALFWAY, a house rule, THE END.
+    ``osd`` "STOP" gets a ■, like a VCR reaching the end of the tape."""
+    width, height = _size(resolution)
+    lines = _intro_lines(title)
+    font, char_width = _intro_font("".join(lines) + subtitle)
+    output = Path(output_path).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="ph_card_") as tmp:
+        texts = {**{f"headline_{i}.txt": line for i, line in enumerate(lines)}, "osd.txt": osd}
+        if subtitle:
+            texts["subline.txt"] = subtitle
+        _write_texts(Path(tmp), texts)
+        if font:
+            shutil.copyfile(font, Path(tmp) / INTRO_FONT_NAME)
+        await _run_ffmpeg([
+            settings.ffmpeg_path, "-y", "-hide_banner", "-filter_complex",
+            intro_filter(
+                width, height, duration, _hex("#FFFFFF"), lines, subtitle, None, char_width=char_width,
+                font=font is not None, countdown=False, stop_icon=osd == "STOP", fade_out=fade_out,
+                subtitle_share=subtitle_share,
+            ),
+            "-map", "[v]", "-map", "[a]", "-t", _f(duration), *_ENCODE, str(output),
+        ], tmp, "title card")
+    return duration
+
+
 # ─── style b: video clip + drink cue ──────────────────────────────────────────────
 
 def video_filter(
     width: int, height: int, clip_seconds: float, fg: str, has_audio: bool, sound: str,
-    show_text: bool = True, recorded: bool = False, countdown: bool = True,
+    show_text: bool = True, recorded: bool = False, countdown: bool = True, frame: Frame | None = None,
 ) -> str:
     """filter_complex for a found clip followed by the freeze-frame beat: the call word over
     the darkened last frame, or (``show_text`` off) just the held frame and the cue.
@@ -585,9 +626,7 @@ def video_filter(
     after_hit = f"gte(t,{_f(hit_at)})"
 
     video = ",".join([
-        f"[0:v]scale={cw}:{ch}:force_original_aspect_ratio=decrease",
-        f"pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2:black",
-        "setsar=1",
+        "[0:v]" + fit_filter(cw, ch, frame),
         f"fps={FPS}",
         f"tpad=stop_mode=clone:stop_duration={_f(VIDEO_TAIL_SECONDS + 0.5)}",
         *([
@@ -656,7 +695,8 @@ async def build_video_transition(
             "-ss", _f(max(0.0, start)), "-t", _f(clip_seconds), "-i", source,
             *(["-i", str(recorded.resolve())] if recorded else []),
             "-filter_complex",
-            video_filter(width, height, clip_seconds, _hex(text_color), has_audio, sound, show_text, bool(recorded)),
+            video_filter(width, height, clip_seconds, _hex(text_color), has_audio, sound, show_text, bool(recorded),
+                         frame=await detect_frame(source, max(0.0, start), clip_seconds)),
             "-map", "[v]", "-map", "[a]", "-t", _f(total),
             *_ENCODE, str(output),
         ]
@@ -780,7 +820,7 @@ async def build_art_card(
 
 def clip_stinger_filter(
     width: int, height: int, clip_seconds: float, fg: str, has_audio: bool, sound: str,
-    countdown: bool, stinger: bool, recorded: bool,
+    countdown: bool, stinger: bool, recorded: bool, frame: Frame | None = None,
 ) -> str:
     """filter_complex: input 0 = the clip (cut to ``clip_seconds`` by the caller), input 1 =
     the looped stinger art (when ``stinger``), input 2 = recorded cue (when ``recorded``).
@@ -789,9 +829,7 @@ def clip_stinger_filter(
     audio); then the art stinger lands the call word on the drink cue."""
     countdown_at = max(0.0, clip_seconds - COUNTDOWN_SECONDS) if countdown else None
     clip_video = [
-        f"[0:v]scale={width}:{height}:force_original_aspect_ratio=decrease",
-        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black",
-        "setsar=1",
+        "[0:v]" + fit_filter(width, height, frame),
         f"fps={FPS}",
         f"trim=duration={_f(clip_seconds)}",
         "setpts=PTS-STARTPTS",
@@ -895,6 +933,7 @@ async def build_clip_with_stinger(
             clip_stinger_filter(
                 width, height, clip_seconds, _hex(text_color), has_audio, sound,
                 countdown, bool(art_path), bool(recorded),
+                frame=await detect_frame(source, max(0.0, start), clip_seconds),
             ),
             "-map", "[v]", "-map", "[a]", "-t", _f(total),
             *_ENCODE, str(output),
@@ -925,6 +964,7 @@ async def _clip_with_held_frame(
             video_filter(
                 width, height, clip_seconds, _hex(text_color), has_audio, sound,
                 show_text, bool(recorded), countdown,
+                frame=await detect_frame(source, max(0.0, start), clip_seconds),
             ),
             "-map", "[v]", "-map", "[a]", "-t", _f(total),
             *_ENCODE, str(output),

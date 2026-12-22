@@ -52,6 +52,14 @@ def migrate_changeover_table(conn: Connection) -> None:
 # Columns added to existing tables after release: (table, column, SQL type + default).
 ADDED_COLUMNS = [
     (CHANGEOVER_TABLE, "style", "TEXT DEFAULT ''"),
+    ("projects", "render_settings", "TEXT DEFAULT ''"),
+    ("renders", "timeline", "TEXT DEFAULT ''"),
+    ("clips", "display_title", "VARCHAR(120) DEFAULT ''"),
+    ("clips", "display_artist", "VARCHAR(120) DEFAULT ''"),
+    ("clips", "source_height", "INTEGER DEFAULT 0"),
+    ("clips", "kind", "VARCHAR(10) DEFAULT ''"),
+    # NULL = unknown (trimmed before this was tracked).
+    ("clips", "source_offset", "FLOAT"),
 ]
 
 

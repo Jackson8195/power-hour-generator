@@ -17,6 +17,9 @@ import type {
   ClipAnalysis,
   RenderProgress,
   RenderLibraryEntry,
+  RenderOptions,
+  TapePreview,
+  TimelineEntry,
   CastDevice,
   ChangoverClip,
   Intro,
@@ -312,6 +315,7 @@ export async function addClip(
     source_thumbnail: string;
     youtube_id: string;
     position: number;
+    kind?: "song" | "clip" | "";
   }
 ): Promise<Clip> {
   return request(`/api/clips/?project_id=${projectId}`, {
@@ -322,12 +326,30 @@ export async function addClip(
 
 export async function updateClip(
   clipId: number,
-  data: { start_time?: number; end_time?: number; position?: number }
+  data: {
+    start_time?: number;
+    end_time?: number;
+    position?: number;
+    display_title?: string;
+    display_artist?: string;
+    kind?: "song" | "clip";
+    /** The preview_url the range was picked on: refused (409) if the clip's media changed since. */
+    expected_media?: string;
+  }
 ): Promise<Clip> {
   return request(`/api/clips/${clipId}`, {
     method: "PATCH",
     body: JSON.stringify(data),
+    keepalive: true, // an autosave sent while the page closes still arrives
   });
+}
+
+/** Put another video in this clip's place in the order; start its download afterwards. */
+export async function replaceClipSource(
+  clipId: number,
+  source: { youtube_id: string; source_title: string; source_artist: string; source_thumbnail: string; kind?: "song" | "clip" | "" }
+): Promise<Clip> {
+  return request(`/api/clips/${clipId}/replace-source`, { method: "POST", body: JSON.stringify(source) });
 }
 
 export async function deleteClip(clipId: number): Promise<void> {
@@ -342,10 +364,6 @@ export async function reorderClips(
     method: "POST",
     body: JSON.stringify(clipIds),
   });
-}
-
-export async function useSuggestedSegment(clipId: number): Promise<Clip> {
-  return request(`/api/clips/${clipId}/use-suggestion`, { method: "POST" });
 }
 
 export async function getClipAnalysis(clipId: number): Promise<ClipAnalysis> {
@@ -380,10 +398,9 @@ export async function getDownloadStatus(
 
 export async function startRender(
   projectId: number,
-  options?: {
-    resolution?: string;
+  /** Settings left out come from the project's saved render settings. */
+  options?: Partial<RenderOptions> & {
     transition_type?: string;
-    include_countdown?: boolean;
     /** Open with the project's intro title card (when one is built and switched on). */
     include_intro?: boolean;
     /** After a good render, trim clips still on their full source and delete the sources. */
@@ -394,6 +411,34 @@ export async function startRender(
     method: "POST",
     body: JSON.stringify(options ?? {}),
   });
+}
+
+export async function getRenderSettings(projectId: number): Promise<RenderOptions> {
+  return request(`/api/projects/${projectId}/render-settings`);
+}
+
+export async function saveRenderSettings(projectId: number, options: RenderOptions): Promise<RenderOptions> {
+  return request(`/api/projects/${projectId}/render-settings`, { method: "PUT", body: JSON.stringify(options) });
+}
+
+/** What a render would play right now, and how long it would run. */
+export async function getTapeTimeline(projectId: number): Promise<{ seconds: number; entries: TimelineEntry[] }> {
+  return request(`/api/render/timeline/${projectId}`);
+}
+
+export async function startPreview(
+  projectId: number,
+  params: { kind: "join" | "opening"; clip_id?: number }
+): Promise<TapePreview> {
+  return request(`/api/previews/${projectId}`, { method: "POST", body: JSON.stringify(params) });
+}
+
+export async function getPreview(projectId: number): Promise<TapePreview> {
+  return request(`/api/previews/${projectId}`);
+}
+
+export async function stopPreview(projectId: number): Promise<void> {
+  return request(`/api/previews/${projectId}`, { method: "DELETE" });
 }
 
 export async function getRenderStatus(

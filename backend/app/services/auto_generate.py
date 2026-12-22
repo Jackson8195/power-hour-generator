@@ -20,6 +20,7 @@ from app.services.audio_analysis import analyze_audio
 from app.services.youtube import (
     _meaningful_terms,
     download_video,
+    explain_download_error,
     lookup_video,
     parse_youtube_id,
     search_youtube,
@@ -635,7 +636,10 @@ async def auto_process_source(
                     clip.status = ClipStatus.ANALYZING
                 await db.commit()
 
-                analysis = await analyze_audio(str(resolved_source), segment_count=count)
+                analysis = await analyze_audio(
+                    str(resolved_source), segment_count=count,
+                    **({"heatmap": dl_result["heatmap"]} if dl_result.get("heatmap") else {}),
+                )
                 if not analysis.get("waveform") or float(analysis.get("duration", 0) or 0) <= 0:
                     raise RuntimeError("Audio analysis did not produce waveform data")
 
@@ -683,6 +687,8 @@ async def auto_process_source(
                     clip.energy = analysis.get("energy")
                     clip.file_path = str(resolved_source)
                     clip.duration = source_seconds
+                    clip.source_offset = 0.0
+                    clip.source_height = dl_result.get("height") or 0
                     clip.start_time = start
                     clip.end_time = end
                     clip.suggested_start = start
@@ -695,10 +701,11 @@ async def auto_process_source(
                 return ready
             except Exception as exc:
                 logger.error("Auto-processing failed for clips %s: %s", clip_ids, exc)
+                reason = explain_download_error(exc) or AUTO_PROCESS_FAILURE_MESSAGE
                 for clip in clips:
                     if clip.status != ClipStatus.READY:
                         clip.status = ClipStatus.ERROR
-                        clip.error_message = AUTO_PROCESS_FAILURE_MESSAGE
+                        clip.error_message = reason
                 await db.commit()
                 await progress(count, "Skipped after processing error", 0.0)
                 return ready

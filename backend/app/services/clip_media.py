@@ -10,10 +10,15 @@ from typing import Awaitable, Callable
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.clip_utils import remove_clip_analysis
+from app.api.clip_utils import load_clip_analysis, remove_clip_analysis, save_clip_analysis
 from app.core.config import settings
 from app.core.security import resolve_managed_path, unlink_managed_file
 from app.models.schemas import ClipDB
+from app.services.audio_analysis import slice_analysis
+
+# Footage kept either side of a trimmed range: enough to move an edge by a phrase or two, and
+# for the song to play on under the transition after it.
+HANDLE_SECONDS = 15.0
 
 Extractor = Callable[..., Awaitable[object]]
 
@@ -47,25 +52,35 @@ async def release_source(db: AsyncSession, file_path: str, clip_id: int) -> bool
 
 
 async def trim_clip(db: AsyncSession, clip: ClipDB, start: float, end: float, extract: Extractor) -> None:
-    """Cut ``start``..``end`` of the clip's source into its own clip file, then release the
-    source (kept while other compilation parts still need it). The source is only touched
+    """Cut ``start``..``end`` of the clip's source into its own clip file, plus up to
+    ``HANDLE_SECONDS`` either side so the range can still be nudged, then release the source (kept while other compilation parts still need it). The source is only touched
     after ``extract`` succeeds. Caller commits."""
     source = clip.file_path
     resolved = resolve_managed_path(source, settings.media_dir)
     if not resolved or not resolved.exists():
         raise FileNotFoundError("No source media available for this clip")
     output_path = clip_output_path(clip.id, clip.youtube_id)
-    await extract(source_path=str(resolved), output_path=str(output_path), start_time=start, end_time=end)
+    source_seconds = float(clip.duration or 0.0)
+    cut_from = max(0.0, start - HANDLE_SECONDS)
+    cut_to = min(source_seconds, end + HANDLE_SECONDS) if source_seconds >= end else end
+    await extract(source_path=str(resolved), output_path=str(output_path), start_time=cut_from, end_time=cut_to)
 
     clip.file_path = str(output_path)
-    clip.duration = end - start
-    clip.start_time = 0.0
-    clip.end_time = clip.duration
+    clip.duration = cut_to - cut_from
+    clip.start_time = start - cut_from
+    clip.end_time = end - cut_from
     clip.suggested_start = None
+    if clip.source_offset is not None:
+        clip.source_offset += cut_from
     await db.flush()  # this clip no longer counts as a user of the source
     if resolved != output_path.resolve():
         await release_source(db, source, clip.id)
-    remove_clip_analysis(clip.id)
+    # Keep the waveform for what is left, so the trimmed clip still opens in the editor.
+    trimmed = slice_analysis(load_clip_analysis(clip.id), cut_from, cut_to)
+    if trimmed:
+        save_clip_analysis(clip.id, trimmed)
+    else:
+        remove_clip_analysis(clip.id)
 
 
 async def finalize_project_media(db: AsyncSession, project_id: int, extract: Extractor) -> dict:

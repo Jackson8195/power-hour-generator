@@ -5,6 +5,7 @@ import HomePage from "./pages/HomePage";
 import ProjectPage from "./pages/ProjectPage";
 import LandingPage from "./pages/LandingPage";
 import TapeShelfPage from "./pages/TapeShelfPage";
+import RemotePage from "./pages/RemotePage";
 import AutoGeneratePage from "./pages/AutoGeneratePage";
 import AutoGenerateProgressPage from "./pages/AutoGenerateProgressPage";
 import WorksInProgressPage from "./pages/WorksInProgressPage";
@@ -22,6 +23,7 @@ export default function App() {
             <Route path="/works-in-progress" element={<WorksInProgressPage />} />
             <Route path="/project/:id" element={<ProjectPage />} />
             <Route path="/power-hours" element={<TapeShelfPage />} />
+            <Route path="/remote" element={<RemotePage />} />
             <Route path="/auto-generate" element={<AutoGeneratePage />} />
             <Route path="/auto-generate/progress/:jobId" element={<AutoGenerateProgressPage />} />
           </Route>

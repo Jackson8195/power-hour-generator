@@ -151,6 +151,7 @@ async def _create_project_and_clips(
             source_artist=item.artist,
             source_thumbnail=item.thumbnail,
             youtube_id=item.youtube_id,
+            kind=item.kind,
             status=ClipStatus.PENDING,
         )
         db.add(clip)
@@ -187,6 +188,7 @@ async def _sync_pending_clips(db: AsyncSession, project_id: int, proposal) -> li
                 source_artist=item.artist,
                 source_thumbnail=item.thumbnail,
                 youtube_id=item.youtube_id,
+                kind=item.kind,
                 status=ClipStatus.PENDING,
             )
             db.add(clip)

@@ -28,8 +28,8 @@ Current intended flow:
    - highlighted recommended sections
    - a draggable selection window on the waveform
 5. User chooses the exact range. It may be shorter or longer than 60 seconds.
-6. "Save range" stores the user’s chosen timestamps as draft selection.
-7. "Trim and discard full video" creates the final clip file and deletes the original full download.
+6. Changes to the range save by themselves as the draft selection. A suggestion shown on an untouched clip stays unsaved until the user takes it (OK, NEXT, or moving it).
+7. "Trim and discard full video" creates the final clip file (plus up to 15s of spare footage either side) and deletes the original full download.
 
 Important:
 - Do not reintroduce automatic final clip selection during download.
@@ -77,6 +77,9 @@ Docker notes:
 - **Render library / mixtape binder**: completed renders are listed via `/api/render/library`.
 - **Casting**: only rendered files served by this app may be cast (`core/security.py`).
 - **Tape downloads**: each tape on the shelf has DOWNLOAD (`GET /api/render/{id}/download`, an attachment; nginx streams it unbuffered) and COPY LINK, which copies that download link for another device on the Wi-Fi. A page opened at localhost swaps in the PC's LAN address: `scripts/docker-up` sets `PH_LAN_HOST`, compose passes it as `LAN_HOST` (`settings.lan_host`), and `/api/health` returns it with `frontend_port`. The casting service is still unwired (no `pychromecast`, no UI)
+- **Render settings** (`RenderSettingsPanel`, `services/render_settings.py`): saved per project (`GET/PUT /api/projects/{id}/render-settings`, `RenderOptions`). Everything defaults to 1080p (downloads, renders, transitions)
+- **Previews** (`api/previews.py`): PREVIEW JOIN and PREVIEW FIRST 3 MIN run the real pipeline at 540p as one in-memory job per project
+- **Phone remote** (`/remote`, `api/remote.py`): a WebSocket hub between the tape shelf's player and phones; nothing is stored. The remote's now/next comes from the `timeline` saved with each render
 
 ## Source of Truth
 
@@ -116,10 +119,18 @@ Invariants the tests in `backend/tests` pin down (keep them true):
 - Each clip downloads to its own file (`{youtube_id}_{clip_id}.mp4`) so clips of the same video never share or delete each other's source
 - Draft ranges are clamped to the media duration; empty ranges are rejected
 - Commit only deletes the source after ffmpeg succeeds
+- Trimmed files keep handles (`HANDLE_SECONDS`, 15s each side), so `start_time`/`end_time` are NOT 0..duration on a trimmed clip; its analysis is sliced to match (`slice_analysis`) and `source_offset` says where the file sits in the original video
+- Range saves send `expected_media` (the `preview_url` the range was picked on) and get a 409 when the clip was trimmed or swapped since. `POST /api/clips/{id}/replace-source` swaps the video but keeps the slot
 - Commit refuses with 409 a clip that is already trimmed (its file is in `clips_dir`) or being trimmed (`_trims_in_progress`), checked before range clamping, so a second device or stale tab can't re-trim a trimmed clip with full-source timestamps or run ffmpeg over its own input. The project page shows the message on the clip and refreshes
 - On startup, clips stuck in DOWNLOADING/ANALYZING and renders stuck in QUEUED/RENDERING are marked ERROR (`core/recovery.py`)
 - Render output filenames are slugified from the project name
-- Render overlays (`mark_song_positions` in `services/ffmpeg.py`): every song gets a top-right `12 / 60` counter (`song_counter_filter`, songs only, transitions never counted; `include_counter` on `RenderRequest`). A song followed by a transition skips the old center 5-4-3-2-1 + DRINK! (the transition does its own corner 3·2·1 + call word); songs with no transition after them keep it
+- Render overlays (`mark_song_positions` in `services/ffmpeg.py`): every song gets a top-right `12 / 60` counter (`song_counter_filter`, songs only, transitions never counted; `include_counter` on `RenderRequest`). A song followed by a transition skips the old center 5-4-3-2-1 + DRINK! (the transition does its own corner 3·2·1 + call word); songs with no transition after them keep it. That countdown is always the clip's last 5 seconds, so short clips count down too (fewer numbers under 6s)
+- `build_timeline` (`services/timeline.py`) is the one place that decides what plays when (songs, transitions, intro, cards, music under transitions); renders, previews, the running time and the remote all use it. Cards: ONE halfway card (4+ songs; no other milestones, the user's choice), house rules (`rules`, spread out, never first) and an ending card. A card is flagged `is_changeover` with a `kind`, so it is never counted as a song
+- Framing (`services/framing.py`): baked-in bars are cropped only when they are symmetric and leave a plausible picture shape; near-16:9 fills the screen, narrower gets blurred sides, wider gets letterboxed. `framing="original"` turns it off
+- "Now playing" text comes from `services/titles.py` (the user's `display_title`/`display_artist` win). `now_playing="reveal"` is "Guess it": songs only (`clip_kind`: `clips.kind`, set by the AI, the music search or the user; worked out for older clips) show "Guess the Song" and a countdown until the title appears for the last `REVEAL_SECONDS`, other videos show their title at the start; the remote must not show it earlier (`reveal_at`)
+- Finished clips are cached in `media/cache` (`RenderPipeline._cache_path`): anything that changes how a clip looks or sounds must be part of that key, or `CACHE_VERSION` bumped. The key uses the video id and position in the original video, so trimming doesn't invalidate it. Each render has its own `temp/render_*` folder, removed however it ends
+- Every long ffmpeg/yt-dlp call goes through `run_process` (`core/proc.py`), which kills the process when its task is cancelled
+- YouTube's "most replayed" curve (`heatmap`) is blended into the highlight score and returned as `replayed`; without one the picks are exactly as before
 - Every rendered clip (songs, video clips, transitions) gets a very quick edge "breath" in `_normalize_clip`: `edge_fades` dips the picture to black (0.15s in / 0.25s out, applied after the countdown overlay) and fades the sound (0.2s in / 0.4s out). The fades eat into each clip, so no time is added; short clips get proportionally shorter fades. `transition_type` is still only a label (the final join is a plain concat)
 - Downloads are limited by `max_concurrent_downloads` (semaphore in `api/downloads.py`)
 - Starting a render returns `clips_included` / `clips_skipped` so the UI can warn about clips left out
@@ -142,7 +153,7 @@ Invariants the tests in `backend/tests` pin down (keep them true):
 - Playlist revision (no full redo): REVISE (`POST /proposals/{id}/revise`, `revise_playlist`) makes ONE planner call that returns only the slots to change (`_plan_revision` drops locked, out-of-range and repeated slots; length is fixed, compilations may claim 2-5 slots); only those are searched and reviewed, a failed one gets an ordinary steered swap, and a slot with nothing usable keeps its old pick. `apply_revision` tags changed slots `revised` (NEW), appends the comment to `notes` and keeps one-step `undo` (`/undo` restores items + notes but keeps current locks). Every later swap and review follows the notes (`_steered_prompt`). `/lock` slots are never changed by REVISE or REPLACE (replace answers 409; a lock set mid-swap wins in `replace_item`). REPLACE takes an optional `note`: a YouTube link is used as-is (`parse_youtube_id` + `lookup_video`), an entry the planner flags `exact` skips the off-topic review, anything else steers the planner. The running revise job id is shared in the AI session (`revise_job_id`) so both devices follow it
 - Proposal speed: clips search with the planner's short `query` phrase (`_clean_query`; songs keep `artist - title`), and a batch's searches run `SEARCH_CONCURRENCY` at a time but are claimed in plan order
 - AI-flow downloads that fail with a network error (DNS, connection, timeout) are retried with backoff (`NETWORK_RETRY_DELAYS`, ~15 min total) instead of erroring the clip. Every build ends in phase `review` (not "running": `job_store.active()` skips it); below `MIN_READY_FRACTION_TO_RENDER` (80%) ready the step text says how many failed so the user replaces them first
-- Phone + desktop in tandem (one responsive frontend, same URLs; Docker serves it on the LAN at `:5173` and `docker-up` prints the address): all shared state lives on the backend. The AI generator's draft (prompt, mode, proposal, transition settings, a generating proposal job) is the in-memory `ai_session_store` (`GET/PUT/DELETE /api/auto-generate/session`, version-bumped, last write wins, cleared on approve); the running build is `GET /api/auto-generate/jobs/active` (declared before `/jobs/{job_id}`). The project page polls while visible and keeps an unsaved local draft range unless the server value changed since the last load (the merge must stay a pure state updater: StrictMode runs updaters twice)
+- Phone + desktop in tandem (one responsive frontend, same URLs; Docker serves it on the LAN at `:5173` and `docker-up` prints the address): all shared state lives on the backend. The AI generator's draft (prompt, mode, proposal, transition settings, a generating proposal job) is the in-memory `ai_session_store` (`GET/PUT/DELETE /api/auto-generate/session`, version-bumped, last write wins, cleared on approve); the running build is `GET /api/auto-generate/jobs/active` (declared before `/jobs/{job_id}`). The project page polls while visible and keeps an unsaved local draft range unless the server value changed since the last load or its media did (the merge must stay a pure state updater: StrictMode runs updaters twice; `localChanges` drops a poll that was already on its way when something was edited here)
 - Downloads prefer H.264 + AAC (`[vcodec^=avc1]` + `m4a`, falling back to any codec) because the review preview plays the source file directly and iPhones can't play VP9/AV1
 - Audio analysis loads via `_load_audio`: librosa first, else an ffmpeg decode to float PCM. librosa 1.0 dropped its audioread fallback and can't open MP4/M4A at all, and the Dockerfile installs librosa unpinned
 - Non-music analysis snaps starts to content changes (`_find_content_boundaries`, within 6s) before pauses, and damps intros/end screens; none of this runs at music likeness 1.0
@@ -174,7 +185,7 @@ When changing the frontend:
   - suggested regions
   - draggable selection window
   - visible selected duration
-  - save draft
+  - save state (ranges autosave; the page flushes them before a render, preview or trim and when it is hidden)
   - commit trim
 
 UX expectations:

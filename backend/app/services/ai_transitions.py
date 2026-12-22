@@ -523,6 +523,9 @@ async def review_transition_results(spec: TransitionSpec, results: list) -> list
     return [r for i, r in enumerate(results) if i not in rejected]
 
 
+STORED_BARS = 400  # the waveform kept with a transition row
+
+
 async def _pick_moment(path: str, source_seconds: float, clip_seconds: float) -> tuple[float, list, float]:
     """``(start, waveform, source_seconds)``: the start of the punchiest ``clip_seconds`` of the
     source via the highlight analysis (snaps to content changes in non-music video), plus the
@@ -530,7 +533,7 @@ async def _pick_moment(path: str, source_seconds: float, clip_seconds: float) ->
     start = None
     waveform: list = []
     try:
-        from app.services.audio_analysis import analyze_audio
+        from app.services.audio_analysis import analyze_audio, shrink_waveform
 
         analysis = await analyze_audio(
             path, clip_duration=max(1, round(clip_seconds)), music_likeness=MOMENT_MUSIC_LIKENESS
@@ -538,7 +541,7 @@ async def _pick_moment(path: str, source_seconds: float, clip_seconds: float) ->
         if analysis.get("duration"):
             source_seconds = float(analysis["duration"])
             start = float(analysis.get("suggested_start") or 0.0)
-            waveform = list(analysis.get("waveform") or [])
+            waveform = shrink_waveform(analysis.get("waveform") or [], STORED_BARS)
     except Exception as exc:  # librosa missing or analysis failed
         logger.info("Transition moment analysis unavailable for %s: %s", path, exc)
     if start is None:

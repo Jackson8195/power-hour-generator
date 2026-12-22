@@ -8,6 +8,8 @@ export interface SearchResult {
   search_source: string;
   match_score: number;
   recommendation_reason: string;
+  /** What YouTube says about the upload; "" when unknown. */
+  definition?: "hd" | "sd" | "";
 }
 
 export type ClipStatus = "pending" | "downloading" | "analyzing" | "ready" | "error";
@@ -32,6 +34,14 @@ export interface Clip {
   preview_url: string;
   has_selection: boolean;
   file_missing: boolean;
+  error_message: string | null;
+  /** Picture height of the downloaded video (0 or null: unknown). */
+  source_height: number | null;
+  /** The "now playing" text the video shows for this clip. */
+  screen_title: string;
+  screen_artist: string;
+  /** Songs are what "guess it" hides; "clip" is any other video. */
+  kind: "song" | "clip";
 }
 
 export interface Project {
@@ -67,6 +77,46 @@ export interface RenderLibraryEntry {
   download_url: string;
   size_bytes: number;
   completed_at: string | null;
+  /** What plays when; empty for tapes rendered before this was stored. */
+  timeline: TimelineEntry[];
+}
+
+export interface TimelineEntry {
+  kind: "song" | "transition" | "intro" | "halfway" | "rule" | "outro";
+  start: number;
+  seconds: number;
+  /** Position among the clips; 0 for everything that isn't one. */
+  number: number;
+  title: string;
+  artist: string;
+  clip_id: number | null;
+  /** "Guess it" tapes: when this clip's title appears on screen (0: not a secret). */
+  reveal_at?: number;
+}
+
+/** How the finished tape looks and sounds, saved per project. */
+export interface RenderOptions {
+  resolution: "1920x1080" | "1280x720";
+  include_countdown: boolean;
+  include_counter: boolean;
+  vcr_start: boolean;
+  now_playing: "start" | "reveal" | "off";
+  framing: "smart" | "original";
+  music_under: boolean;
+  include_halfway: boolean;
+  include_outro: boolean;
+  rules: string[];
+}
+
+/** A quick low-res look at one join, or at the tape's opening. */
+export interface TapePreview {
+  preview_id: string;
+  kind: "join" | "opening";
+  clip_id: number | null;
+  status: "building" | "ready" | "error";
+  progress: number;
+  url: string;
+  error_message: string;
 }
 
 export interface CastDevice {
@@ -83,6 +133,13 @@ export interface ClipHighlight {
   label: string;
 }
 
+/** One step of YouTube's "most replayed" curve (value 0-1). */
+export interface ReplayedBin {
+  start: number;
+  end: number;
+  value: number;
+}
+
 export interface ClipAnalysis {
   clip_id: number;
   preview_url: string;
@@ -91,6 +148,7 @@ export interface ClipAnalysis {
   suggested_end: number;
   waveform: number[];
   highlights: ClipHighlight[];
+  replayed?: ReplayedBin[];
 }
 
 export interface AutoGenerateProposalItem {

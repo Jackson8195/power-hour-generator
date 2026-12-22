@@ -8,6 +8,7 @@ const ROUTES: { pattern: string; label: string; parent: string | null }[] = [
   { pattern: "/works-in-progress", label: "Works In Progress", parent: "/" },
   { pattern: "/project/:id", label: "Project", parent: "/works-in-progress" },
   { pattern: "/power-hours", label: "Tape Shelf", parent: "/" },
+  { pattern: "/remote", label: "Phone Remote", parent: "/power-hours" },
   { pattern: "/auto-generate", label: "Auto Generate", parent: "/" },
   { pattern: "/auto-generate/progress/:jobId", label: "Building", parent: "/auto-generate" },
 ];

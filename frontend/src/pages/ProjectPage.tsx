@@ -11,21 +11,16 @@ import {
 import {
   SortableContext,
   sortableKeyboardCoordinates,
-  useSortable,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
-import { CSS } from "@dnd-kit/utilities";
 import { Link, useParams } from "react-router-dom";
 import {
   Search,
   Download,
   Trash2,
   Play,
-  Sparkles,
-  GripVertical,
-  ChevronDown,
-  Scissors,
-  CheckCircle2,
+  Replace,
+  X,
 } from "lucide-react";
 import Spinner from "../components/Spinner";
 import type {
@@ -34,6 +29,7 @@ import type {
   ProjectDetail,
   RenderProgress,
   SearchResult,
+  TapePreview,
 } from "../utils/types";
 import {
   ApiError,
@@ -46,27 +42,50 @@ import {
   getAiTransitions,
   getClipAnalysis,
   getRecommendedTracks,
+  getPreview,
   getProject,
+  getTapeTimeline,
   reorderClips,
+  replaceClipSource,
   searchYouTube,
   startDownload,
+  startPreview,
   startRender,
+  stopPreview,
   updateClip,
-  useSuggestedSegment,
 } from "../utils/api";
 import clsx from "clsx";
 import CrtStaticText from "../components/CrtStaticText";
 import ChangeoverBuilder from "../components/ChangeoverBuilder";
 import IntroBuilder from "../components/IntroBuilder";
 import AiTransitionReview from "../components/AiTransitionReview";
-import WaveformRangeEditor from "../components/WaveformRangeEditor";
+import ClipReviewCard, { isTrimmed, type SaveState } from "../components/ClipReviewCard";
+import PreviewPlayer from "../components/PreviewPlayer";
+import RenderSettingsPanel from "../components/RenderSettingsPanel";
+import TapeOverview from "../components/TapeOverview";
+import type { DraftRange } from "../components/WaveformRangeEditor";
 import { formatTime } from "../utils/time";
 import StudioPage from "../components/StudioPage";
 import SegmentedControl from "../components/SegmentedControl";
 import { usePageCrumb } from "../components/StudioNav";
 import { useConfirm } from "../components/ConfirmDialog";
 
-type DraftRange = { start: number; end: number };
+const AUTOSAVE_MS = 600;
+const PREVIEW_POLL_MS = 700;
+const CHECKED_KEY = "power-hour-checked-clips-";
+
+function messageOf(err: unknown, fallback: string) {
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
+function loadChecked(projectId: number): number[] {
+  try {
+    const stored = JSON.parse(window.localStorage.getItem(CHECKED_KEY + projectId) ?? "[]");
+    return Array.isArray(stored) ? stored : [];
+  } catch {
+    return [];
+  }
+}
 
 function formatSearchSourceLabel(source: string): string {
   if (source === "youtube_api") return "YOUTUBE API";
@@ -96,13 +115,25 @@ export default function ProjectPage() {
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
   );
   const [expandedClipId, setExpandedClipId] = useState<number | null>(null);
-  const [analysisByClip, setAnalysisByClip] = useState<Record<number, ClipAnalysis>>({});
+  // Kept with the media it describes: a trim or a swapped video makes it stale.
+  const [analysisByClip, setAnalysisByClip] = useState<Record<number, { media: string; analysis: ClipAnalysis }>>({});
   const [loadingAnalysis, setLoadingAnalysis] = useState<Record<number, boolean>>({});
   const [draftRanges, setDraftRanges] = useState<Record<number, DraftRange>>({});
-  const [savingClipIds, setSavingClipIds] = useState<Record<number, boolean>>({});
+  const [saveStates, setSaveStates] = useState<Record<number, SaveState>>({});
   const [committingClipIds, setCommittingClipIds] = useState<Record<number, boolean>>({});
-  // A trim the server refused or that failed, shown on that clip until the next attempt.
-  const [trimErrors, setTrimErrors] = useState<Record<number, string>>({});
+  // A save or trim the server refused or that failed, shown on that clip until the next attempt.
+  const [clipNotices, setClipNotices] = useState<Record<number, string>>({});
+  // Anything else that went wrong, shown until dismissed.
+  const [problem, setProblem] = useState("");
+  const [searchedFor, setSearchedFor] = useState("");
+  const [addingIds, setAddingIds] = useState<string[]>([]);
+  // The clip whose video is being swapped: search results then replace it instead of adding.
+  const [replacing, setReplacing] = useState<Clip | null>(null);
+  const [checkedIds, setCheckedIds] = useState<number[]>(() => loadChecked(projectId));
+  const [undoOrder, setUndoOrder] = useState<number[] | null>(null);
+  const [preview, setPreview] = useState<TapePreview | null>(null);
+  const [tapeSeconds, setTapeSeconds] = useState(0);
+  const [settingsSaves, setSettingsSaves] = useState(0);
   const confirm = useConfirm();
   usePageCrumb(project?.name);
   // AI transitions made by the AI build: reviewable here too (trim, text) until the render.
@@ -118,22 +149,26 @@ export default function ProjectPage() {
       .catch(() => setHasAiTransitions(false));
   }, [projectId]);
 
-  // The range each clip had on the server at the last load. A draft that still matches it
-  // has not been touched here, so it follows the server (e.g. a range saved on the phone);
-  // a draft that differs is an unsaved edit on this device and is kept.
-  const serverRanges = useRef<Record<number, DraftRange>>({});
+  // The range (and media) each clip had on the server at the last load. A draft that still
+  // matches it has not been touched here, so it follows the server (e.g. a range saved on the
+  // phone); a draft that differs is an unsaved edit on this device and is kept.
+  const serverRanges = useRef<Record<number, DraftRange & { media: string }>>({});
   const dragging = useRef(false);
+  // Counts local changes, so a poll that was already on its way can't undo one.
+  const localChanges = useRef(0);
 
   const loadProject = useCallback(async () => {
+    const changesBefore = localChanges.current;
     try {
       const data = await getProject(projectId);
-      if (dragging.current) return; // don't reshuffle the list under a finger mid-drag
+      // Don't reshuffle the list under a finger mid-drag, or show what an edit just replaced.
+      if (dragging.current || changesBefore !== localChanges.current) return;
       setProject(data);
       // Captured outside the updater: React may run updaters twice (StrictMode), so they
       // must not read a ref they also change.
       const baseline = serverRanges.current;
       serverRanges.current = Object.fromEntries(
-        data.clips.map((clip) => [clip.id, { start: clip.start_time, end: clip.end_time }])
+        data.clips.map((clip) => [clip.id, { start: clip.start_time, end: clip.end_time, media: clip.preview_url }])
       );
       setDraftRanges((prev) => {
         const next: Record<number, DraftRange> = {};
@@ -142,7 +177,8 @@ export default function ProjectPage() {
           const before = baseline[clip.id];
           const local = prev[clip.id];
           const untouched = !local || !before || (local.start === before.start && local.end === before.end);
-          next[clip.id] = untouched ? server : local;
+          // Times picked on other media (it was trimmed or swapped since) mean nothing now.
+          next[clip.id] = untouched || before.media !== clip.preview_url ? server : local;
         }
         return next;
       });
@@ -150,6 +186,100 @@ export default function ProjectPage() {
       console.error("Failed to load project:", err);
     }
   }, [projectId]);
+
+  // ─── Autosave: edits wait here for a moment, then go out one at a time. ───
+  const pendingRanges = useRef<Record<number, DraftRange & { media: string }>>({});
+  const saveTimer = useRef(0);
+  const saveChain = useRef<Promise<boolean>>(Promise.resolve(true));
+
+  /** Save every waiting range now. False when one could not be saved. */
+  const flushDrafts = useCallback((): Promise<boolean> => {
+    window.clearTimeout(saveTimer.current);
+    async function saveAll() {
+      let ok = true;
+      for (const id of Object.keys(pendingRanges.current).map(Number)) {
+        const sent = pendingRanges.current[id];
+        delete pendingRanges.current[id];
+        setSaveStates((prev) => ({ ...prev, [id]: "saving" }));
+        try {
+          const saved = await updateClip(id, {
+            start_time: sent.start,
+            end_time: sent.end,
+            expected_media: sent.media,
+          });
+          localChanges.current += 1;
+          const server = { start: saved.start_time, end: saved.end_time };
+          serverRanges.current = { ...serverRanges.current, [id]: { ...server, media: saved.preview_url } };
+          setProject((prev) => prev && { ...prev, clips: prev.clips.map((c) => (c.id === id ? saved : c)) });
+          // Still what was sent (no newer drag): show what the server made of it.
+          setDraftRanges((prev) => {
+            const local = prev[id];
+            return local && local.start === sent.start && local.end === sent.end ? { ...prev, [id]: server } : prev;
+          });
+          setSaveStates((prev) => ({ ...prev, [id]: "saved" }));
+          setClipNotices((prev) => ({ ...prev, [id]: "" }));
+        } catch (err) {
+          ok = false;
+          const gone = err instanceof ApiError && (err.status === 409 || err.status === 404);
+          if (gone) {
+            // Changed or deleted on another device: drop this edit and show the current version.
+            const server = serverRanges.current[id];
+            if (server) setDraftRanges((prev) => ({ ...prev, [id]: { start: server.start, end: server.end } }));
+          } else if (!pendingRanges.current[id]) {
+            pendingRanges.current[id] = sent; // goes out again with the next save
+          }
+          setSaveStates((prev) => ({ ...prev, [id]: "error" }));
+          setClipNotices((prev) => ({ ...prev, [id]: messageOf(err, "This range could not be saved.") }));
+          if (gone) void loadProject();
+        }
+      }
+      return ok;
+    }
+    saveChain.current = saveChain.current.then(saveAll);
+    return saveChain.current;
+  }, [loadProject]);
+
+  function queueDraft(clip: Clip, range: DraftRange) {
+    if (range.end <= range.start) return;
+    localChanges.current += 1;
+    pendingRanges.current[clip.id] = { ...range, media: clip.preview_url };
+  }
+
+  function changeDraft(clip: Clip, range: DraftRange) {
+    setDraftRanges((prev) => ({ ...prev, [clip.id]: range }));
+    queueDraft(clip, range);
+    window.clearTimeout(saveTimer.current);
+    saveTimer.current = window.setTimeout(() => void flushDrafts(), AUTOSAVE_MS);
+  }
+
+  // Leaving the page or switching apps never loses the last drag.
+  useEffect(() => {
+    const save = () => {
+      if (document.hidden) void flushDrafts();
+    };
+    document.addEventListener("visibilitychange", save);
+    window.addEventListener("pagehide", flushDrafts);
+    return () => {
+      document.removeEventListener("visibilitychange", save);
+      window.removeEventListener("pagehide", flushDrafts);
+      void flushDrafts();
+    };
+  }, [flushDrafts]);
+
+  useEffect(() => {
+    window.localStorage.setItem(CHECKED_KEY + projectId, JSON.stringify(checkedIds));
+  }, [checkedIds, projectId]);
+
+  // Running time of a render right now. Follows every reload, so transitions count too.
+  useEffect(() => {
+    let current = true;
+    getTapeTimeline(projectId)
+      .then((tape) => current && setTapeSeconds(tape.seconds))
+      .catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, [projectId, project, settingsSaves]);
 
   useEffect(() => {
     loadProject();
@@ -221,47 +351,52 @@ export default function ProjectPage() {
     return () => renderWsRef.current?.close();
   }, [projectId]);
 
-  async function ensureAnalysis(clipId: number) {
-    if (analysisByClip[clipId] || loadingAnalysis[clipId]) {
-      return;
-    }
-
+  async function ensureAnalysis(clip: Clip) {
+    const { id: clipId, preview_url: media } = clip;
+    if (analysisByClip[clipId]?.media === media) return;
     setLoadingAnalysis((prev) => ({ ...prev, [clipId]: true }));
     try {
       const analysis = await getClipAnalysis(clipId);
-      setAnalysisByClip((prev) => ({ ...prev, [clipId]: analysis }));
-      setDraftRanges((prev) => ({
-        ...prev,
-        [clipId]: prev[clipId] ?? {
-          start: analysis.suggested_start,
-          end: analysis.suggested_end,
-        },
-      }));
+      setAnalysisByClip((prev) => ({ ...prev, [clipId]: { media, analysis } }));
+      // Nothing chosen yet: start from the suggestion, unsaved until the user takes it.
+      setDraftRanges((prev) => {
+        const current = prev[clipId];
+        if (current && current.end > current.start) return prev;
+        return { ...prev, [clipId]: { start: analysis.suggested_start, end: analysis.suggested_end } };
+      });
     } catch (err) {
-      console.error("Failed to load analysis:", err);
+      setClipNotices((prev) => ({ ...prev, [clipId]: messageOf(err, "The waveform could not be loaded.") }));
     } finally {
       setLoadingAnalysis((prev) => ({ ...prev, [clipId]: false }));
     }
   }
 
-  async function handleSearch(e: React.FormEvent) {
-    e.preventDefault();
-    if (!searchQuery.trim()) return;
+  // Load the open clip's waveform, and again when its media changes under it.
+  const openClip = project?.clips.find((clip) => clip.id === expandedClipId);
+  const openMedia = openClip?.status === "ready" ? openClip.preview_url : "";
+  useEffect(() => {
+    if (openClip && openMedia) void ensureAnalysis(openClip);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [expandedClipId, openMedia]);
 
+  async function runSearch(query: string) {
+    if (!query.trim()) return;
     setSearching(true);
+    setProblem("");
     try {
-      const results = await searchYouTube(searchQuery, 10, projectId, musicOnly);
-      setSearchResults(results);
+      setSearchResults(await searchYouTube(query, 10, projectId, musicOnly));
+      setSearchedFor(query);
     } catch (err) {
-      console.error("Search failed:", err);
+      setProblem(`Search failed: ${messageOf(err, "try again in a moment.")}`);
     } finally {
       setSearching(false);
     }
   }
 
-  async function handleAddClip(result: SearchResult) {
+  async function handleAddClip(result: SearchResult, isSong: boolean) {
     if (!project) return;
-
+    setAddingIds((prev) => [...prev, result.youtube_id]);
+    setProblem("");
     try {
       const clip = await addClip(projectId, {
         source_url: `https://www.youtube.com/watch?v=${result.youtube_id}`,
@@ -270,16 +405,142 @@ export default function ProjectPage() {
         source_thumbnail: result.thumbnail,
         youtube_id: result.youtube_id,
         position: project.clips.length,
+        kind: isSong ? "song" : "", // otherwise the server listens to it
       });
-
-      await startDownload(clip.id);
+      try {
+        await startDownload(clip.id);
+      } catch (err) {
+        await deleteClip(clip.id).catch(() => {}); // or it would wait forever
+        throw err;
+      }
       await loadProject();
-      await loadRecommendations();
       setSearchResults((prev) => prev.filter((r) => r.youtube_id !== result.youtube_id));
       setRecommendedResults((prev) => prev.filter((r) => r.youtube_id !== result.youtube_id));
+      void loadRecommendations();
     } catch (err) {
-      console.error("Failed to add clip:", err);
+      setProblem(`"${result.title}" was not added: ${messageOf(err, "try again in a moment.")}`);
+    } finally {
+      setAddingIds((prev) => prev.filter((id) => id !== result.youtube_id));
     }
+  }
+
+  async function handleRetry(clip: Clip) {
+    setProblem("");
+    try {
+      await startDownload(clip.id);
+      await loadProject();
+    } catch (err) {
+      setProblem(`Could not retry "${clip.source_title}": ${messageOf(err, "try again in a moment.")}`);
+    }
+  }
+
+  function handleFindReplacement(clip: Clip) {
+    const query = `${clip.screen_artist} ${clip.screen_title}`.trim();
+    setReplacing(clip);
+    setSearchQuery(query);
+    setSearchResults([]);
+    setActiveTab("search");
+    void runSearch(query);
+  }
+
+  async function handleReplace(result: SearchResult) {
+    const clip = replacing;
+    if (!clip) return;
+    if (clip.has_selection) {
+      const ok = await confirm({
+        title: "SWAP THE VIDEO?",
+        body: (
+          <>
+            <span className="text-magenta-text">{result.title}</span> takes this clip&apos;s place in the order. The old
+            video and its range are deleted, so you pick a new range once it has downloaded.
+          </>
+        ),
+        confirmLabel: "SWAP IT",
+      });
+      if (!ok) return;
+    }
+    setProblem("");
+    try {
+      delete pendingRanges.current[clip.id];
+      await saveChain.current;
+      await replaceClipSource(clip.id, {
+        youtube_id: result.youtube_id,
+        source_title: result.title,
+        source_artist: result.artist,
+        source_thumbnail: result.thumbnail,
+        kind: clip.kind,
+      });
+      setReplacing(null);
+      setSearchResults([]);
+      setSearchedFor("");
+      setSearchQuery("");
+      setCheckedIds((prev) => prev.filter((id) => id !== clip.id));
+      setClipNotices((prev) => ({ ...prev, [clip.id]: "" }));
+      setActiveTab("timeline");
+      localChanges.current += 1;
+    } catch (err) {
+      setProblem(`The video was not swapped: ${messageOf(err, "try again in a moment.")}`);
+      return;
+    }
+    await handleRetry(clip); // starts its download
+  }
+
+  async function handleTextChange(
+    clip: Clip,
+    change: { display_title?: string; display_artist?: string; kind?: Clip["kind"] }
+  ) {
+    try {
+      const saved = await updateClip(clip.id, change);
+      localChanges.current += 1;
+      setProject((prev) => prev && { ...prev, clips: prev.clips.map((c) => (c.id === clip.id ? saved : c)) });
+    } catch (err) {
+      setClipNotices((prev) => ({ ...prev, [clip.id]: messageOf(err, "That could not be saved.") }));
+    }
+  }
+
+  /** OK, NEXT: keep this range and open the next clip that has not been checked. */
+  async function handleApprove(clip: Clip) {
+    const draft = draftRanges[clip.id];
+    if (!project || !draft || draft.end <= draft.start) return;
+    if (draft.start !== clip.start_time || draft.end !== clip.end_time) queueDraft(clip, draft);
+    if (!(await flushDrafts())) return; // the clip says why
+    const checked = new Set([...checkedIds, clip.id]);
+    setCheckedIds([...checked]);
+    const at = project.clips.findIndex((c) => c.id === clip.id);
+    const rest = [...project.clips.slice(at + 1), ...project.clips.slice(0, at)];
+    setExpandedClipId(rest.find((c) => c.status === "ready" && !c.file_missing && !checked.has(c.id))?.id ?? null);
+  }
+
+  async function handlePreview(kind: TapePreview["kind"], clipId?: number) {
+    if (!(await flushDrafts())) {
+      setProblem("One of your ranges could not be saved. Check the clip marked Not saved.");
+      return;
+    }
+    try {
+      setPreview(await startPreview(projectId, { kind, clip_id: clipId }));
+    } catch (err) {
+      setProblem(`No preview: ${messageOf(err, "try again in a moment.")}`);
+    }
+  }
+
+  const buildingPreview = preview?.status === "building" ? preview.preview_id : "";
+  useEffect(() => {
+    if (!buildingPreview) return;
+    const timer = window.setInterval(() => {
+      getPreview(projectId)
+        .then((next) => setPreview((prev) => (prev && next.preview_id === prev.preview_id ? next : prev)))
+        .catch((err) => {
+          // Gone: another device asked for a different preview, or the server restarted.
+          if (!(err instanceof ApiError)) return;
+          setPreview((prev) => prev && { ...prev, status: "error", error_message: "The preview was stopped." });
+        });
+    }, PREVIEW_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [buildingPreview, projectId]);
+
+  function closePreview() {
+    if (preview?.status === "building") void stopPreview(projectId).catch(() => {});
+    setPreview(null);
   }
 
   function handleDragEnd(event: DragEndEvent) {
@@ -292,20 +553,39 @@ export default function ProjectPage() {
     const reordered = [...project.clips];
     const [moved] = reordered.splice(oldIndex, 1);
     reordered.splice(newIndex, 0, moved);
-    handleReorder(reordered.map((c) => c.id));
+    setUndoOrder(null);
+    void handleReorder(reordered.map((c) => c.id));
   }
 
   async function handleReorder(clipIds: number[]) {
     if (!project) return;
     // Optimistically reorder in UI
     const reordered = clipIds.map((id) => project.clips.find((c) => c.id === id)!);
+    localChanges.current += 1;
     setProject({ ...project, clips: reordered });
     try {
       await reorderClips(project.id, clipIds);
+      localChanges.current += 1;
     } catch (err) {
-      console.error("Failed to reorder clips:", err);
+      setProblem(`The new order was not saved: ${messageOf(err, "try again in a moment.")}`);
       await loadProject();
     }
+  }
+
+  /** Shuffle and build up: one tap changes the whole order, so it can be undone. */
+  function handleArrange(clips: Clip[]) {
+    if (!project) return;
+    setUndoOrder((current) => current ?? project.clips.map((c) => c.id));
+    void handleReorder(clips.map((c) => c.id));
+  }
+
+  function handleUndoOrder() {
+    if (!project || !undoOrder) return;
+    const ids = project.clips.map((c) => c.id);
+    // Clips may have been added or removed since.
+    const order = [...undoOrder.filter((id) => ids.includes(id)), ...ids.filter((id) => !undoOrder.includes(id))];
+    setUndoOrder(null);
+    void handleReorder(order);
   }
 
   async function handleDeleteClip(clip: Clip) {
@@ -328,53 +608,13 @@ export default function ProjectPage() {
       await loadProject();
       await loadRecommendations();
     } catch (err) {
-      console.error("Failed to delete clip:", err);
+      setProblem(`The clip was not removed: ${messageOf(err, "try again in a moment.")}`);
     }
   }
 
-  async function handleExpandClip(clip: Clip) {
-    if (clip.preview_url.includes("/media/clips/")) {
-      return;
-    }
-    const nextExpanded = expandedClipId === clip.id ? null : clip.id;
-    setExpandedClipId(nextExpanded);
-    if (nextExpanded === clip.id && clip.status === "ready") {
-      await ensureAnalysis(clip.id);
-    }
-  }
-
-  async function handleUseSuggestion(clip: Clip) {
-    setSavingClipIds((prev) => ({ ...prev, [clip.id]: true }));
-    try {
-      const updated = await useSuggestedSegment(clip.id);
-      setDraftRanges((prev) => ({
-        ...prev,
-        [clip.id]: { start: updated.start_time, end: updated.end_time },
-      }));
-      await loadProject();
-    } catch (err) {
-      console.error("Failed to apply suggestion:", err);
-    } finally {
-      setSavingClipIds((prev) => ({ ...prev, [clip.id]: false }));
-    }
-  }
-
-  async function handleSaveDraft(clip: Clip) {
-    const draft = draftRanges[clip.id];
-    if (!draft || draft.end <= draft.start) return;
-
-    setSavingClipIds((prev) => ({ ...prev, [clip.id]: true }));
-    try {
-      await updateClip(clip.id, {
-        start_time: draft.start,
-        end_time: draft.end,
-      });
-      await loadProject();
-    } catch (err) {
-      console.error("Failed to save clip range:", err);
-    } finally {
-      setSavingClipIds((prev) => ({ ...prev, [clip.id]: false }));
-    }
+  function handleExpandClip(clip: Clip) {
+    void flushDrafts();
+    setExpandedClipId((current) => (current === clip.id ? null : clip.id));
   }
 
   async function handleCommitSelection(clip: Clip) {
@@ -385,7 +625,8 @@ export default function ProjectPage() {
       body: (
         <>
           This cuts the final clip ({formatTime(draft.start)} to {formatTime(draft.end)}) and deletes the full source
-          download. To change the range afterwards you would have to download the video again.
+          download. A little footage either side is kept, so you can still nudge the edges. For a different part of the
+          video you would have to download it again.
         </>
       ),
       confirmLabel: "TRIM IT",
@@ -393,30 +634,23 @@ export default function ProjectPage() {
     if (!ok) return;
 
     setCommittingClipIds((prev) => ({ ...prev, [clip.id]: true }));
-    setTrimErrors((prev) => ({ ...prev, [clip.id]: "" }));
+    setClipNotices((prev) => ({ ...prev, [clip.id]: "" }));
     try {
-      await commitClipSelection(clip.id, {
-        start_time: draft.start,
-        end_time: draft.end,
-      });
-      await loadProject();
-      setAnalysisByClip((prev) => {
+      // Saved first, so nothing picked on the full video is still waiting once it is gone.
+      queueDraft(clip, draft);
+      if (!(await flushDrafts())) return;
+      await commitClipSelection(clip.id, { start_time: draft.start, end_time: draft.end });
+      localChanges.current += 1;
+      setSaveStates((prev) => {
         const next = { ...prev };
         delete next[clip.id];
         return next;
       });
+      await loadProject();
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Trim failed";
-      setTrimErrors((prev) => ({ ...prev, [clip.id]: message }));
+      setClipNotices((prev) => ({ ...prev, [clip.id]: messageOf(err, "Trim failed") }));
       // 409: another device already trimmed it. Pull the current state so this one shows it too.
-      if (err instanceof ApiError && err.status === 409) {
-        await loadProject();
-        setAnalysisByClip((prev) => {
-          const next = { ...prev };
-          delete next[clip.id];
-          return next;
-        });
-      }
+      if (err instanceof ApiError && err.status === 409) await loadProject();
     } finally {
       setCommittingClipIds((prev) => ({ ...prev, [clip.id]: false }));
     }
@@ -425,10 +659,15 @@ export default function ProjectPage() {
   // Clips with a saved range that still point at their full download (AI review flow, or a
   // manual clip saved but not trimmed): rendering trims them afterwards.
   const sourceClips = (project?.clips ?? []).filter(
-    (c) => c.status === "ready" && c.has_selection && !c.preview_url.includes("/media/clips/")
+    (c) => c.status === "ready" && c.has_selection && !isTrimmed(c)
   );
 
   async function handleStartRender() {
+    // The render uses what the server has: get the last drag there first.
+    if (!(await flushDrafts())) {
+      setRenderError("One of your ranges could not be saved. Check the clip marked Not saved, then render again.");
+      return;
+    }
     const onSource = sourceClips.length;
     if (onSource > 0) {
       const ok = await confirm({
@@ -438,7 +677,7 @@ export default function ProjectPage() {
             {onSource} clip{onSource === 1 ? " is" : "s are"} still on {onSource === 1 ? "its" : "their"} full source
             video. The render uses your ranges as they are now. When it finishes,{" "}
             {onSource === 1 ? "it's trimmed to its range and the full video is" : "they're trimmed to their ranges and the full videos are"}{" "}
-            deleted to free up space.
+            deleted to free up space. A little footage either side is kept, so you can still nudge the edges.
           </>
         ),
         confirmLabel: "RENDER",
@@ -473,7 +712,7 @@ export default function ProjectPage() {
       setActiveRenderId(null);
       setRenderProgress(null);
     } catch (err) {
-      console.error("Failed to cancel render:", err);
+      setRenderError(`The render was not cancelled: ${messageOf(err, "try again in a moment.")}`);
     }
   }
 
@@ -592,6 +831,9 @@ export default function ProjectPage() {
                     style={{ width: `${renderProgress.progress}%` }}
                   />
                 </div>
+                {renderProgress.status === "error" && renderProgress.error_message ? (
+                  <p className="type-body mt-3 !text-status-error">{renderProgress.error_message}</p>
+                ) : null}
                 {renderProgress.status === "rendering" && (
                   <div className="mt-4 flex items-center justify-between gap-4">
                     <p className="type-body">
@@ -639,7 +881,7 @@ export default function ProjectPage() {
               <p className="type-body mt-1 !text-inherit">
                 {sourceClips.length} clip{sourceClips.length === 1 ? " has" : "s have"} a range pre-selected on the full
                 video (the AI&apos;s pick, or one you saved). Open REVIEW CLIPS to check each one and drag the window
-                wherever you like; rendering trims them to these ranges.
+                wherever you like: OK, NEXT moves you through them. Rendering trims them to these ranges.
                 {aiIntro ? " The AI also wrote the INTRO title card below: check its title too." : ""}
               </p>
             </div>
@@ -673,6 +915,26 @@ export default function ProjectPage() {
           {/* Shot notification (changeover) builder */}
           <ChangeoverBuilder projectId={projectId} />
 
+          <RenderSettingsPanel projectId={projectId} onSaved={() => setSettingsSaves((count) => count + 1)} />
+
+          {project.clips.length > 0 ? (
+            <TapeOverview
+              clips={project.clips}
+              seconds={tapeSeconds}
+              checked={project.clips.filter((clip) => checkedIds.includes(clip.id)).length}
+              canUndo={undoOrder !== null}
+              previewBusy={preview?.status === "building"}
+              onReorder={handleArrange}
+              onUndo={handleUndoOrder}
+              onPreview={() => void handlePreview("opening")}
+              onOpenClip={(clip) => {
+                setActiveTab("timeline");
+                void flushDrafts();
+                setExpandedClipId(clip.id);
+              }}
+            />
+          ) : null}
+
           <div className="mb-5 max-w-xl">
             <SegmentedControl
               label="Project section"
@@ -687,7 +949,32 @@ export default function ProjectPage() {
 
           {activeTab === "search" && (
             <div>
-          <form onSubmit={handleSearch} className="mb-2 flex gap-2">
+          {replacing ? (
+            <div className="osd-notice osd-notice--warn mb-4 flex flex-wrap items-center gap-3">
+              <div className="min-w-0 flex-1">
+                <p className="osd-notice__title">SWAPPING A VIDEO</p>
+                <p className="type-body mt-1 !text-inherit">
+                  Pick the upload that replaces {replacing.source_title}
+                  {replacing.source_height ? ` (${replacing.source_height}p)` : ""}. It keeps its place in the order.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReplacing(null)}
+                className="crt-action retro-button-ghost inline-flex items-center gap-2 px-3 py-2"
+              >
+                <X className="h-4 w-4" />
+                <span className="crt-action__label type-label" data-text="KEEP IT">KEEP IT</span>
+              </button>
+            </div>
+          ) : null}
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void runSearch(searchQuery);
+            }}
+            className="mb-2 flex gap-2"
+          >
             <input
               type="text"
               className="retro-input w-full px-4 py-3 font-mono text-sm tracking-[0.12em]"
@@ -744,14 +1031,22 @@ export default function ProjectPage() {
                   key={result.youtube_id}
                   result={result}
                   alreadyAdded={project.clips.some((clip) => clip.youtube_id === result.youtube_id)}
-                  onAdd={() => handleAddClip(result)}
+                  busy={addingIds.includes(result.youtube_id)}
+                  swap={replacing !== null}
+                  onAdd={() => void (replacing ? handleReplace(result) : handleAddClip(result, musicOnly))}
                   badgeLabel={result.match_score > 0 ? `Score ${result.match_score.toFixed(1)}` : ""}
                 />
               ))}
             </div>
           )}
+          {searchedFor && !searching && searchResults.length === 0 ? (
+            <p className="retro-panel type-body mb-6 px-4 py-4">
+              Nothing else found for &quot;{searchedFor}&quot;. Try fewer words
+              {musicOnly ? ", or switch off Music videos only" : ""}.
+            </p>
+          ) : null}
 
-          <div className="mb-6">
+          <div className={clsx("mb-6", replacing && "hidden")}>
             <div className="mb-3 flex items-center justify-between">
               <div>
                 <p className="font-retro text-lg tracking-[0.18em] text-zinc-200">RECOMMENDED NEXT PICKS</p>
@@ -773,7 +1068,8 @@ export default function ProjectPage() {
                     key={`rec-${result.youtube_id}`}
                     result={result}
                     alreadyAdded={project.clips.some((clip) => clip.youtube_id === result.youtube_id)}
-                    onAdd={() => handleAddClip(result)}
+                    busy={addingIds.includes(result.youtube_id)}
+                    onAdd={() => void handleAddClip(result, false)}
                     badgeLabel="Recommended"
                     subcopy={result.recommendation_reason}
                   />
@@ -821,20 +1117,30 @@ export default function ProjectPage() {
                           clip={clip}
                           index={index}
                           expanded={expandedClipId === clip.id}
-                          analysis={analysisByClip[clip.id]}
+                          checked={checkedIds.includes(clip.id)}
+                          analysis={
+                            analysisByClip[clip.id]?.media === clip.preview_url
+                              ? analysisByClip[clip.id].analysis
+                              : undefined
+                          }
                           draft={draftRanges[clip.id]}
                           loadingAnalysis={loadingAnalysis[clip.id] ?? false}
-                          saving={savingClipIds[clip.id] ?? false}
+                          saveState={saveStates[clip.id]}
                           committing={committingClipIds[clip.id] ?? false}
-                          trimError={trimErrors[clip.id] ?? ""}
+                          notice={clipNotices[clip.id] ?? ""}
+                          previewBusy={preview?.status === "building"}
                           onExpand={() => handleExpandClip(clip)}
-                          onDelete={() => handleDeleteClip(clip)}
-                          onUseSuggestion={() => handleUseSuggestion(clip)}
-                          onSaveDraft={() => handleSaveDraft(clip)}
-                          onCommit={() => handleCommitSelection(clip)}
-                          onDraftChange={(range) =>
-                            setDraftRanges((prev) => ({ ...prev, [clip.id]: range }))
+                          onDelete={() => void handleDeleteClip(clip)}
+                          onRetry={() => void handleRetry(clip)}
+                          onReplace={() => handleFindReplacement(clip)}
+                          onCommit={() => void handleCommitSelection(clip)}
+                          onDraftChange={(range) => changeDraft(clip, range)}
+                          onTitleChange={(title, artist) =>
+                            void handleTextChange(clip, { display_title: title, display_artist: artist })
                           }
+                          onKindChange={(kind) => void handleTextChange(clip, { kind })}
+                          onPreviewJoin={() => void handlePreview("join", clip.id)}
+                          onApprove={() => void handleApprove(clip)}
                         />
                       ))}
                     </div>
@@ -844,6 +1150,18 @@ export default function ProjectPage() {
             </div>
           )}
 
+        {problem ? (
+          <div
+            role="alert"
+            className="osd-notice osd-notice--error !fixed inset-x-4 bottom-20 z-50 mx-auto flex max-w-xl items-start gap-3 !bg-[#1a0808] md:bottom-6"
+          >
+            <p className="type-body min-w-0 flex-1 !text-inherit">{problem}</p>
+            <button onClick={() => setProblem("")} className="icon-button shrink-0" aria-label="Dismiss">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        ) : null}
+        {preview ? <PreviewPlayer preview={preview} onClose={closePreview} /> : null}
       </div>
     </StudioPage>
   );
@@ -852,17 +1170,24 @@ export default function ProjectPage() {
 function SearchResultCard({
   result,
   alreadyAdded,
+  busy,
+  swap = false,
   onAdd,
   badgeLabel,
   subcopy,
 }: {
   result: SearchResult;
   alreadyAdded: boolean;
+  busy: boolean;
+  /** Picking a replacement for a clip instead of adding one. */
+  swap?: boolean;
   onAdd: () => void;
   badgeLabel?: string;
   subcopy?: string;
 }) {
   const sourceLabel = formatSearchSourceLabel(result.search_source);
+  const label = alreadyAdded ? "ADDED" : swap ? "SWAP IN" : "ADD";
+  const Icon = swap ? Replace : Download;
 
   return (
     <div className="tracklist-row">
@@ -876,6 +1201,11 @@ function SearchResultCard({
           <p className="truncate font-retro text-lg tracking-[0.12em] text-magenta-text">{result.title}</p>
           {badgeLabel ? <span className="retro-chip retro-chip--info">{badgeLabel}</span> : null}
           {sourceLabel ? <span className="retro-chip retro-chip--pink">{sourceLabel}</span> : null}
+          {result.definition === "sd" ? (
+            <span className="retro-chip retro-chip--error" title="Low resolution: it will look soft on a TV">
+              SD ONLY
+            </span>
+          ) : null}
         </div>
         <p className="type-body">
           {result.artist}
@@ -885,348 +1215,14 @@ function SearchResultCard({
       </div>
       <button
         onClick={onAdd}
-        disabled={alreadyAdded}
+        disabled={alreadyAdded || busy}
         className="crt-action retro-button-primary inline-flex shrink-0 items-center gap-2 px-4 py-2 font-retro text-lg tracking-[0.16em] disabled:cursor-not-allowed disabled:opacity-40"
       >
-        <Download className="h-3.5 w-3.5" />
-        <span className="crt-action__label" data-text={alreadyAdded ? "ADDED" : "ADD"}>
-          {alreadyAdded ? "ADDED" : "ADD"}
+        {busy ? <Spinner className="h-3.5 w-3.5" /> : <Icon className="h-3.5 w-3.5" />}
+        <span className="crt-action__label" data-text={label}>
+          {label}
         </span>
       </button>
-    </div>
-  );
-}
-
-function ClipReviewCard({
-  clip,
-  index,
-  expanded,
-  analysis,
-  draft,
-  loadingAnalysis,
-  saving,
-  committing,
-  trimError,
-  onExpand,
-  onDelete,
-  onUseSuggestion,
-  onSaveDraft,
-  onCommit,
-  onDraftChange,
-}: {
-  clip: Clip;
-  index: number;
-  expanded: boolean;
-  analysis?: ClipAnalysis;
-  draft?: DraftRange;
-  loadingAnalysis: boolean;
-  saving: boolean;
-  committing: boolean;
-  trimError: string;
-  onExpand: () => void;
-  onDelete: () => void;
-  onUseSuggestion: () => void;
-  onSaveDraft: () => void;
-  onCommit: () => void;
-  onDraftChange: (range: DraftRange) => void;
-}) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: clip.id });
-  const dragStyle = { transform: CSS.Transform.toString(transform), transition };
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const [playhead, setPlayhead] = useState<number | null>(null);
-
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video || !expanded) return;
-    let frame = 0;
-    const tick = () => {
-      setPlayhead(video.currentTime);
-      if (!video.paused && !video.ended) frame = window.requestAnimationFrame(tick);
-    };
-    const start = () => {
-      window.cancelAnimationFrame(frame);
-      frame = window.requestAnimationFrame(tick);
-    };
-    const update = () => setPlayhead(video.currentTime);
-    video.addEventListener("play", start);
-    video.addEventListener("seeked", update);
-    video.addEventListener("loadedmetadata", update);
-    return () => {
-      window.cancelAnimationFrame(frame);
-      video.removeEventListener("play", start);
-      video.removeEventListener("seeked", update);
-      video.removeEventListener("loadedmetadata", update);
-    };
-  }, [expanded, loadingAnalysis, clip.preview_url]);
-  const selection = draft ?? { start: clip.start_time, end: clip.end_time };
-  const maxDuration = analysis?.duration || clip.duration || 0;
-  const hasValidSelection = selection.end > selection.start;
-  const committedClip = clip.preview_url.includes("/media/clips/");
-
-  function seekVideo(time: number) {
-    if (videoRef.current) {
-      videoRef.current.currentTime = time;
-      videoRef.current.play();
-    }
-  }
-
-  const statusCopy = {
-    pending: "Waiting to download",
-    downloading: "Downloading source video",
-    analyzing: "Building waveform and recommendations",
-    ready: clip.has_selection ? "Selection saved" : "Ready for review",
-    error: "Something failed",
-  }[clip.status];
-
-  return (
-    <div
-      ref={setNodeRef}
-      style={dragStyle}
-      className={clsx(
-        "tracklist-row flex-col !items-stretch gap-0 p-0",
-        committedClip && "tracklist-row--locked",
-        isDragging && "opacity-50"
-      )}
-    >
-      <div className="flex flex-wrap items-center gap-3 p-3 sm:flex-nowrap sm:p-4">
-        <button
-          {...attributes}
-          {...listeners}
-          className="-m-2 shrink-0 cursor-grab touch-none p-2 text-phosphor-text/50 hover:text-phosphor-text/80 active:cursor-grabbing"
-          aria-label="Drag to reorder"
-          tabIndex={-1}
-        >
-          <GripVertical className="h-5 w-5" />
-        </button>
-        <span className="tracklist-row__num">{String(index + 1).padStart(2, "0")}</span>
-
-        {clip.source_thumbnail ? (
-          <img
-            src={clip.source_thumbnail}
-            alt={clip.source_title}
-            className="hidden h-14 w-24 shrink-0 object-cover ring-1 ring-phosphor/10 sm:block"
-          />
-        ) : (
-          <div className="hidden h-14 w-24 shrink-0 items-center justify-center bg-crt-panel sm:flex">
-            <Play className="h-4 w-4 text-phosphor-text/50" />
-          </div>
-        )}
-
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <p className="font-retro text-lg tracking-[0.12em] text-magenta-text max-sm:line-clamp-2 sm:truncate">{clip.source_title}</p>
-            {committedClip && (
-              <span className="retro-chip retro-chip--ok">
-                <CheckCircle2 className="h-3 w-3" />
-                Clipped
-              </span>
-            )}
-            {clip.file_missing && (
-              <span className="retro-chip retro-chip--error">⚠ File Missing</span>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2 font-mono text-sm uppercase tracking-[0.14em] text-phosphor-text/70">
-            <span>{clip.source_artist}</span>
-            {clip.bpm && <span>· {Math.round(clip.bpm)} BPM</span>}
-            <span>· {statusCopy}</span>
-          </div>
-        </div>
-
-        {clip.has_selection && (
-          <>
-            <span className="tracklist-row__leader hidden sm:block" />
-            <span className="tracklist-row__time max-sm:hidden">
-              {formatTime(clip.start_time)}–{formatTime(clip.end_time)}
-            </span>
-          </>
-        )}
-
-        <div className="flex items-center gap-2 max-sm:w-full max-sm:justify-end">
-        {clip.has_selection && (
-          <span className="tracklist-row__time mr-auto sm:hidden">
-            {formatTime(clip.start_time)}–{formatTime(clip.end_time)}
-          </span>
-        )}
-        {clip.status === "ready" && !committedClip && (
-          <button
-            onClick={onExpand}
-            className="crt-action retro-button-secondary inline-flex items-center gap-2 px-3 py-2 font-retro text-lg tracking-[0.16em]"
-          >
-            <ChevronDown className={clsx("h-4 w-4 transition-transform", expanded && "rotate-180")} />
-            <span
-              className="crt-action__label"
-              data-text={clip.has_selection ? "EDIT REVIEW" : "OPEN REVIEW"}
-            >
-              {clip.has_selection ? "EDIT REVIEW" : "OPEN REVIEW"}
-            </span>
-          </button>
-        )}
-
-        <button
-          onClick={onDelete}
-          className="icon-button icon-button--danger shrink-0"
-          aria-label={`Remove ${clip.source_title}`}
-          title="Remove clip"
-        >
-          <Trash2 className="h-4 w-4" />
-        </button>
-        </div>
-      </div>
-
-      {clip.status !== "ready" && (
-        <p className="px-4 pb-4 type-body">
-          {clip.status === "error" ? clip.source_title + " failed to process." : statusCopy}
-        </p>
-      )}
-
-      {clip.status === "ready" && committedClip && (
-        <p className="px-4 pb-4 type-body">
-          This clip is already trimmed. Replace or delete it to change the selection.
-        </p>
-      )}
-
-      {clip.status === "ready" && !expanded && !clip.has_selection && (
-        <p className="px-4 pb-4 type-body">
-          Analysis is ready. Click Open Review to see the waveform and choose a range.
-        </p>
-      )}
-
-      {expanded && clip.status === "ready" && (
-        <div className="retro-tray">
-          {loadingAnalysis ? (
-            <div className="flex h-56 items-center justify-center text-phosphor-text/60">
-              <Spinner className="mr-2 h-4 w-4" />
-              Loading analysis...
-            </div>
-          ) : (
-            <div>
-              <div className="mb-4 flex flex-col gap-3 border-b border-phosphor/10 pb-4 lg:flex-row lg:items-start lg:justify-between">
-                <div>
-                  <p className="font-retro text-lg tracking-[0.18em] text-zinc-200">TRIM ON THE WAVEFORM</p>
-                  <p className="mt-1 type-body">
-                    Drag the left or right edge of the selection window to choose the exact clip length.
-                  </p>
-                </div>
-                {analysis && (
-                  <button
-                    onClick={onUseSuggestion}
-                    disabled={saving}
-                    className="crt-action retro-button-secondary inline-flex items-center gap-2 px-3 py-2 font-retro text-lg tracking-[0.16em]"
-                  >
-                    {saving ? (
-                      <Spinner className="h-3.5 w-3.5" />
-                    ) : (
-                      <Sparkles className="h-3.5 w-3.5" />
-                    )}
-                    <span className="crt-action__label" data-text="USE RECOMMENDATION">
-                      USE RECOMMENDATION
-                    </span>
-                  </button>
-                )}
-              </div>
-
-              <div className="grid grid-cols-[minmax(0,1fr)] gap-4 lg:grid-cols-[1.05fr_0.95fr]">
-                <div className="space-y-3">
-                  {clip.preview_url && (
-                    <video
-                      ref={videoRef}
-                      src={clip.preview_url}
-                      controls
-                      playsInline
-                      preload="metadata"
-                      className="w-full rounded-bezel border border-phosphor/12 bg-black"
-                    />
-                  )}
-                  <div className="border border-phosphor/10 bg-crt-panel/90 p-3 type-body">
-                    <div className="flex items-center justify-between">
-                      <span>Chosen range</span>
-                      <span className="font-mono text-zinc-200">
-                        {formatTime(selection.start)} to {formatTime(selection.end)}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex items-center justify-between">
-                      <span>Selection length</span>
-                      <span className="font-mono text-zinc-200">
-                        {formatTime(Math.max(selection.end - selection.start, 0))}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="space-y-4">
-                  <WaveformRangeEditor
-                    waveform={analysis?.waveform ?? []}
-                    highlights={analysis?.highlights ?? []}
-                    duration={maxDuration}
-                    selection={selection}
-                    onSeek={seekVideo}
-                    playhead={playhead}
-                    onChange={onDraftChange}
-                  />
-
-                  {analysis?.highlights?.length ? (
-                    <div className="flex flex-wrap gap-2">
-                      {analysis.highlights.map((highlight) => (
-                        <button
-                          key={`${highlight.start}-${highlight.end}`}
-                          onClick={() => {
-                            onDraftChange({ start: highlight.start, end: highlight.end });
-                            seekVideo(highlight.start);
-                          }}
-                          className="retro-chip retro-chip--info transition-colors hover:border-magenta/40 hover:text-magenta-pale"
-                        >
-                          {highlight.label}: {formatTime(highlight.start)} to {formatTime(highlight.end)}
-                        </button>
-                      ))}
-                    </div>
-                  ) : null}
-
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      onClick={onSaveDraft}
-                      disabled={!hasValidSelection || saving}
-                      className="crt-action retro-button-secondary inline-flex items-center gap-2 px-3 py-2 font-retro text-lg tracking-[0.16em] disabled:cursor-not-allowed disabled:opacity-40"
-                    >
-                      {saving ? <Spinner className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-                      <span className="crt-action__label" data-text="SAVE RANGE">
-                        SAVE RANGE
-                      </span>
-                    </button>
-                    <button
-                      onClick={onCommit}
-                      disabled={!hasValidSelection || committing || saving || committedClip}
-                      className={committedClip
-                        ? "inline-flex items-center gap-2 px-3 py-2 font-retro text-lg tracking-[0.16em] border border-status-ok/30 bg-status-ok/5 text-status-ok/70 cursor-not-allowed"
-                        : "crt-action retro-button-warn inline-flex items-center gap-2 px-3 py-2 font-retro text-lg tracking-[0.16em] disabled:cursor-not-allowed disabled:opacity-40"
-                      }
-                    >
-                      {committing ? (
-                        <Spinner className="h-3.5 w-3.5" />
-                      ) : (
-                        <Scissors className="h-3.5 w-3.5" />
-                      )}
-                      <span className="crt-action__label" data-text={committedClip ? "CLIP TRIMMED!" : "TRIM AND DISCARD FULL VIDEO"}>
-                        {committedClip ? "CLIP TRIMMED!" : "TRIM AND DISCARD FULL VIDEO"}
-                      </span>
-                    </button>
-                  </div>
-
-                  {trimError ? (
-                    <div className="osd-notice osd-notice--warn" role="alert">
-                      <p className="osd-notice__title">TRIM NOT DONE</p>
-                      <p className="type-body mt-1 !text-inherit">{trimError}</p>
-                    </div>
-                  ) : null}
-
-                  <p className="type-body">
-                    Saving keeps your chosen timestamps. Trimming creates the final clip file and frees the original download.
-                  </p>
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
     </div>
   );
 }

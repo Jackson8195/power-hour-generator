@@ -11,6 +11,7 @@ from typing import Optional
 import httpx
 
 from app.core.config import settings
+from app.core.proc import run_process
 from app.models.schemas import ClipDB, SearchResult
 
 logger = logging.getLogger(__name__)
@@ -202,6 +203,7 @@ async def _search_with_api(query: str, max_results: int, music: bool = True) -> 
             details_map[item["id"]] = {
                 "duration": _parse_iso_duration(item["contentDetails"]["duration"]),
                 "view_count": item.get("statistics", {}).get("viewCount", ""),
+                "definition": item["contentDetails"].get("definition", ""),
             }
 
         return [
@@ -212,6 +214,7 @@ async def _search_with_api(query: str, max_results: int, music: bool = True) -> 
                 thumbnail=item["snippet"]["thumbnails"].get("high", item["snippet"]["thumbnails"]["default"])["url"],
                 duration=details_map.get(item["id"]["videoId"], {}).get("duration", ""),
                 view_count=details_map.get(item["id"]["videoId"], {}).get("view_count", ""),
+                definition=details_map.get(item["id"]["videoId"], {}).get("definition", ""),
                 search_source="youtube_api",
             )
             for item in search_data.get("items", [])
@@ -320,6 +323,9 @@ def _rank_search_results(
             if "vevo" in artist_norm or "official" in artist_norm:
                 score += 1.5
 
+            if result.definition == "sd":
+                score -= 1.5  # same song, sharper picture
+
         score += min(_parse_view_count(result.view_count) / 50_000_000, 3)
         result.match_score = round(score, 2)
         scored.append(result)
@@ -365,14 +371,9 @@ async def download_video(
         "--no-playlist",
     ]
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await proc.communicate()
+    returncode, stdout, stderr = await run_process(cmd)
 
-    if proc.returncode != 0:
+    if returncode != 0:
         raise RuntimeError(f"yt-dlp failed: {stderr.decode()}")
 
     json_lines = [l for l in stdout.decode().strip().split("\n") if l.startswith("{")]
@@ -391,7 +392,30 @@ async def download_video(
         "duration": data.get("duration", 0),
         "title": html.unescape(data.get("title", "")),
         "artist": html.unescape(data.get("channel", data.get("uploader", ""))),
+        "height": int(data.get("height") or 0),
+        "heatmap": data.get("heatmap") or None,  # "most replayed", when YouTube has enough views
     }
+
+
+# What went wrong, in words a user can act on: (text in yt-dlp's error, message).
+_DOWNLOAD_ERRORS = (
+    ("confirm your age", "YouTube only shows this video to signed-in adults. Pick another upload."),
+    ("private video", "This video is private. Pick another upload."),
+    ("in your country", "This video is blocked in your country. Pick another upload."),
+    ("copyright", "This video was taken down over copyright. Pick another upload."),
+    ("members-only", "This video is for channel members only. Pick another upload."),
+    ("video unavailable", "This video is no longer on YouTube. Pick another upload."),
+    ("not a bot", "YouTube is refusing downloads right now. Wait a while, then retry."),
+    ("http error 429", "YouTube is refusing downloads right now. Wait a while, then retry."),
+    ("http error 403", "YouTube refused the download. Retry; if it keeps failing, yt-dlp needs an update."),
+    ("no space left", "The disk is full. Free up some space, then retry."),
+)
+
+
+def explain_download_error(error: object) -> str:
+    """A plain sentence for a yt-dlp failure, or "" when it isn't a known one."""
+    text = str(error).lower()
+    return next((message for marker, message in _DOWNLOAD_ERRORS if marker in text), "")
 
 
 async def download_audio_only(

@@ -6,6 +6,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.changeover import delete_changeover_media_files
+from app.api.previews import cancel_preview, delete_preview_files
+from app.services.render_settings import load_options, save_options
 from app.services.intro import delete_intro_files
 from app.api.clip_utils import remove_clip_analysis, serialize_clip
 from app.core.database import get_db
@@ -13,6 +15,7 @@ from app.core.config import settings
 from app.core.security import unlink_managed_file
 from app.models.schemas import (
     ChangoverClipDB, IntroDB, ProjectDB, ClipDB, RenderDB, ProjectCreate, ProjectResponse, ProjectDetail,
+    RenderOptions,
 )
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
@@ -75,6 +78,25 @@ async def get_project(project_id: int, db: AsyncSession = Depends(get_db)):
     return detail
 
 
+@router.get("/{project_id}/render-settings", response_model=RenderOptions)
+async def get_render_settings(project_id: int, db: AsyncSession = Depends(get_db)):
+    """How this project's tapes look and sound."""
+    project = await db.get(ProjectDB, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return load_options(project)
+
+
+@router.put("/{project_id}/render-settings", response_model=RenderOptions)
+async def put_render_settings(project_id: int, options: RenderOptions, db: AsyncSession = Depends(get_db)):
+    project = await db.get(ProjectDB, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    save_options(project, options)
+    await db.flush()
+    return options
+
+
 @router.delete("/{project_id}")
 async def delete_project(project_id: int, db: AsyncSession = Depends(get_db)):
     """Delete a project and all its clips, renders, and changeover media."""
@@ -87,6 +109,9 @@ async def delete_project(project_id: int, db: AsyncSession = Depends(get_db)):
 
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
+
+    await cancel_preview(project_id)
+    delete_preview_files(project_id)
 
     for clip in project.clips:
         if clip.file_path:

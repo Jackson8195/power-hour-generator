@@ -43,8 +43,9 @@ def test_commit_trims_then_deletes_source(client, make_clip, media_file, monkeyp
     resp = client.post(f"/api/clips/{clip_id}/commit", json={"start_time": 10, "end_time": 70})
     assert resp.status_code == 200
     body = resp.json()
-    assert body["duration"] == 60
-    assert (body["start_time"], body["end_time"]) == (0.0, 60)
+    # The range is unchanged; up to 15s either side stays in the file so it can be nudged.
+    assert body["duration"] == 85
+    assert (body["start_time"], body["end_time"]) == (10.0, 70.0)
     assert not source.exists()
 
 
@@ -75,8 +76,8 @@ def test_commit_clamps_to_duration(client, make_clip, media_file, monkeypatch):
     monkeypatch.setattr(clips_api, "extract_clip_segment", fake_extract)
     resp = client.post(f"/api/clips/{clip_id}/commit", json={"start_time": 50, "end_time": 150})
     assert resp.status_code == 200
-    assert seen == {"start": 50, "end": 90.0}
-    assert resp.json()["duration"] == 40.0
+    assert seen == {"start": 35, "end": 90.0}
+    assert (resp.json()["start_time"], resp.json()["end_time"]) == (15.0, 55.0)
 
 
 def test_deleting_clip_removes_its_media(client, make_clip, media_file):

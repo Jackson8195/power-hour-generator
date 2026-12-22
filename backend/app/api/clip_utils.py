@@ -7,6 +7,7 @@ from typing import Any
 from app.core.config import settings
 from app.core.security import resolve_managed_path
 from app.models.schemas import ClipDB, ClipResponse
+from app.services.titles import now_playing
 
 
 def analysis_file_path(clip_id: int) -> Path:
@@ -30,6 +31,17 @@ def remove_clip_analysis(clip_id: int) -> None:
     analysis_file_path(clip_id).unlink(missing_ok=True)
 
 
+def clip_kind(clip: ClipDB) -> str:
+    """"song" or "clip" (a show, web or other video). What the user, the search or the AI said;
+    for clips from before that was kept, how musical the sound is, else whether there's an artist."""
+    if clip.kind:
+        return clip.kind
+    likeness = load_clip_analysis(clip.id).get("music_likeness")
+    if likeness is not None:
+        return "song" if likeness >= 0.5 else "clip"
+    return "song" if now_playing(clip.source_title, clip.source_artist)[1] else "clip"
+
+
 def media_url_for_path(file_path: str) -> str:
     if not file_path:
         return ""
@@ -44,7 +56,11 @@ def serialize_clip(clip: ClipDB) -> ClipResponse:
     from pathlib import Path
     data = ClipResponse.model_validate(clip).model_dump()
     data["file_path"] = ""
+    data["kind"] = clip_kind(clip)
     data["preview_url"] = media_url_for_path(clip.file_path)
     data["has_selection"] = bool(clip.file_path and clip.end_time > clip.start_time)
     data["file_missing"] = bool(clip.file_path and not Path(clip.file_path).exists())
+    data["screen_title"], data["screen_artist"] = now_playing(
+        clip.source_title, clip.source_artist, clip.display_title or "", clip.display_artist or ""
+    )
     return ClipResponse(**data)

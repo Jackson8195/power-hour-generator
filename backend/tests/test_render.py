@@ -129,11 +129,11 @@ def test_finalize_trims_source_clips_after_a_good_render(make_clip, db, monkeypa
 
     counts = asyncio.run(run())
     assert counts == {"trimmed": 2, "failed": 0}
-    assert sorted(cuts) == [(30.0, 90.0), (400.0, 455.0)]
+    assert sorted(cuts) == [(15.0, 105.0), (385.0, 470.0)]  # 15s of footage kept either side
     assert not source.exists() and done.exists()
     rows = {r["id"]: r for r in db.execute("SELECT id, file_path, start_time, end_time FROM clips")}
     assert Path(rows[a]["file_path"]).parent == settings.clips_dir
-    assert (rows[b]["start_time"], rows[b]["end_time"]) == (0.0, 55.0)
+    assert (rows[b]["start_time"], rows[b]["end_time"]) == (15.0, 70.0)
     assert rows[c]["file_path"] == str(done)
 
 
@@ -188,6 +188,11 @@ def test_songs_are_numbered_and_skip_the_countdown_before_a_transition():
     assert [(c["song_number"], c["song_total"]) for c in songs] == [(1, 3), (2, 3), (3, 3)]
     assert [c["followed_by_changeover"] for c in songs] == [True, False, False]
     assert "song_number" not in clips[1]  # transitions are never counted
+
+    # A card (halfway, a rule, the ending) has no drink countdown, so the song keeps its own.
+    with_card = [{"title": "a"}, {"is_changeover": True, "card": {"title": "THE END"}}]
+    mark_song_positions(with_card)
+    assert with_card[0]["followed_by_changeover"] is False
 
 
 def test_song_counter_overlay_renders_with_real_ffmpeg(tmp_path):

@@ -1,6 +1,7 @@
 """Render pipeline endpoints with WebSocket progress updates."""
 
 import asyncio
+import json
 import logging
 from datetime import datetime
 from pathlib import Path
@@ -16,12 +17,12 @@ from app.core.database import get_db, async_session
 from app.core.security import public_render_url, resolve_managed_path
 from app.core.storage import build_render_output_path
 from app.models.schemas import (
-    ProjectDB, ClipDB, RenderDB, RenderLibraryEntry, RenderRequest, RenderProgress, RenderStatus, ClipStatus,
+    ProjectDB, ClipDB, RenderDB, RenderLibraryEntry, RenderOptions, RenderRequest, RenderProgress, RenderStatus, ClipStatus,
 )
-from app.services.ffmpeg import RenderPipeline, extract_clip_segment
+from app.services.ffmpeg import REVEAL_SECONDS, RenderPipeline, extract_clip_segment
 from app.services.clip_media import finalize_project_media
-from app.services.changeover import apply_changeover_interleave
-from app.services.intro import apply_intro
+from app.services.render_settings import load_options, options_for
+from app.services.timeline import build_timeline, describe
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/render", tags=["render"])
@@ -41,13 +42,9 @@ def _build_output_url(output_path: str) -> str:
     return public_render_url(output_path)
 
 
-@router.post("/{project_id}")
-async def start_render(
-    project_id: int,
-    request: RenderRequest,
-    db: AsyncSession = Depends(get_db),
-):
-    """Start rendering a Power Hour video."""
+async def load_ready_clips(db: AsyncSession, project_id: int) -> tuple[ProjectDB, list[ClipDB], list[str]]:
+    """``(project, clips a render would use in order, titles it would leave out)``. Raises when
+    there is nothing to render or a file is gone."""
     result = await db.execute(
         select(ProjectDB)
         .options(selectinload(ProjectDB.clips))
@@ -58,34 +55,53 @@ async def start_render(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
+    ordered = sorted(project.clips, key=lambda c: c.position)
     ready_clips = [
-        c for c in project.clips
+        c for c in ordered
         if c.status == ClipStatus.READY and c.file_path and c.end_time > c.start_time
     ]
     ready_ids = {c.id for c in ready_clips}
-    skipped_clips = [
-        c.source_title or f"Clip {c.id}"
-        for c in sorted(project.clips, key=lambda c: c.position)
-        if c.id not in ready_ids
-    ]
+    skipped_clips = [c.source_title or f"Clip {c.id}" for c in ordered if c.id not in ready_ids]
     if not ready_clips:
         raise HTTPException(status_code=400, detail="No reviewed clips with a selected range to render")
 
-    from pathlib import Path
     missing = [c.source_title or f"Clip {c.id}" for c in ready_clips if not Path(c.file_path).exists()]
     if missing:
         raise HTTPException(
             status_code=400,
             detail=f"Missing media files for: {', '.join(missing)}. Delete and re-add these clips.",
         )
+    return project, ready_clips, skipped_clips
 
-    ready_clips.sort(key=lambda c: c.position)
+
+@router.get("/timeline/{project_id}")
+async def project_timeline(project_id: int, db: AsyncSession = Depends(get_db)):
+    """What a render would play right now, and how long it would run."""
+    try:
+        project, clips, _ = await load_ready_clips(db, project_id)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise
+        return {"seconds": 0.0, "entries": []}
+    entries = describe(await build_timeline(db, project_id, project.name, clips, load_options(project)))
+    return {"seconds": round(sum(e["seconds"] for e in entries), 1), "entries": entries}
+
+
+@router.post("/{project_id}")
+async def start_render(
+    project_id: int,
+    request: RenderRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Start rendering a Power Hour video."""
+    project, ready_clips, skipped_clips = await load_ready_clips(db, project_id)
+    options = options_for(project, request)
 
     # Create render record
     render = RenderDB(
         project_id=project_id,
         output_path="",
-        resolution=request.resolution,
+        resolution=options.resolution,
         status=RenderStatus.QUEUED,
     )
     db.add(render)
@@ -95,27 +111,14 @@ async def start_render(
     render_id = render.id
     output_path = _build_output_path(project.name, project_id, render_id)
     render.output_path = str(output_path)
+    clip_data = await build_timeline(
+        db, project_id, project.name, ready_clips, options, include_intro=request.include_intro
+    )
+    render.timeline = json.dumps(describe(clip_data, REVEAL_SECONDS if options.now_playing == "reveal" else 0.0))
     await db.commit()
 
-    # Prepare clip data for the pipeline
-    clip_data = [
-        {
-            "file_path": clip.file_path,
-            "start_time": clip.start_time,
-            "end_time": clip.end_time,
-            "title": clip.source_title,
-        }
-        for clip in ready_clips
-    ]
-
-    # Interleave the project's changeover clip between songs, if one is ready
-    clip_data = await apply_changeover_interleave(db, project_id, clip_data)
-    # Open with the project's intro title card (when one is built and switched on).
-    if request.include_intro:
-        clip_data = await apply_intro(db, project_id, clip_data)
-
     # Start render in background
-    task = asyncio.create_task(_run_render(render_id, clip_data, str(output_path), request, project_id))
+    task = asyncio.create_task(_run_render(render_id, clip_data, str(output_path), request, project_id, options))
     _render_tasks[render_id] = task
 
     return {
@@ -132,8 +135,10 @@ async def _run_render(
     output_path: str,
     request: RenderRequest,
     project_id: int | None = None,
+    options: RenderOptions | None = None,
 ):
     """Background render task."""
+    options = options or request
     async with async_session() as db:
         result = await db.execute(select(RenderDB).where(RenderDB.id == render_id))
         render = result.scalar_one_or_none()
@@ -154,11 +159,13 @@ async def _run_render(
             pipeline = RenderPipeline(
                 clips=clips,
                 output_path=output_path,
-                resolution=request.resolution,
+                resolution=options.resolution,
                 transition_type=request.transition_type,
-                include_countdown=request.include_countdown,
-                include_counter=request.include_counter,
-                vcr_start=request.vcr_start,
+                include_countdown=options.include_countdown,
+                include_counter=options.include_counter,
+                vcr_start=options.vcr_start,
+                now_playing=options.now_playing,
+                framing=options.framing,
                 progress_callback=progress_callback,
                 on_encoder_selected=on_encoder_selected,
             )
@@ -280,6 +287,7 @@ async def render_library(db: AsyncSession = Depends(get_db)):
                 download_url=f"/api/render/{render.id}/download",
                 size_bytes=resolved.stat().st_size if resolved and resolved.is_file() else 0,
                 completed_at=render.completed_at,
+                timeline=json.loads(render.timeline or "[]"),
             )
         )
     return entries

@@ -2,12 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import clsx from "clsx";
-import { Download, Film, FolderOpen, Link2, Play, Trash2, X } from "lucide-react";
+import { Download, Film, FolderOpen, Link2, Play, Smartphone, Trash2, X } from "lucide-react";
 import type { RenderLibraryEntry } from "../utils/types";
 import { listRenderedVideos, cancelRender, healthCheck } from "../utils/api";
 import StudioPage from "../components/StudioPage";
 import CrtStaticText from "../components/CrtStaticText";
 import { useConfirm } from "../components/ConfirmDialog";
+import { useRemoteSocket } from "../utils/remote";
 
 const TAPES_PER_ROW = 10;
 const ROWS_PER_PAGE = 2;
@@ -218,15 +219,27 @@ export default function TapeShelfPage() {
       eyebrow="FINISHED POWER HOURS"
       title="TAPE SHELF"
       actions={
-        <button
-          onClick={() => navigate("/works-in-progress")}
-          className="crt-action retro-button-secondary inline-flex items-center gap-3 px-4 py-3"
-        >
-          <FolderOpen className="h-4 w-4" />
-          <span className="crt-action__label type-label" data-text="WORKS IN PROGRESS">
-            WORKS IN PROGRESS
-          </span>
-        </button>
+        <>
+          <button
+            onClick={() => navigate("/remote")}
+            className="crt-action retro-button-secondary inline-flex items-center gap-3 px-4 py-3"
+            title="Control the tape playing on another screen"
+          >
+            <Smartphone className="h-4 w-4" />
+            <span className="crt-action__label type-label" data-text="PHONE REMOTE">
+              PHONE REMOTE
+            </span>
+          </button>
+          <button
+            onClick={() => navigate("/works-in-progress")}
+            className="crt-action retro-button-secondary inline-flex items-center gap-3 px-4 py-3"
+          >
+            <FolderOpen className="h-4 w-4" />
+            <span className="crt-action__label type-label" data-text="WORKS IN PROGRESS">
+              WORKS IN PROGRESS
+            </span>
+          </button>
+        </>
       }
     >
       {error ? (
@@ -436,16 +449,84 @@ export default function TapeShelfPage() {
         </div>
       )}
 
-      {playing ? <TapePlayer render={playing} onClose={() => setPlayingId(null)} /> : null}
+      {playing ? (
+        <TapePlayer
+          render={playing}
+          remoteLink={shareLink("/remote", lan.host, lan.port)}
+          onClose={() => setPlayingId(null)}
+        />
+      ) : null}
     </StudioPage>
   );
 }
 
-function TapePlayer({ render, onClose }: { render: RenderLibraryEntry; onClose: () => void }) {
+const REPORT_MS = 1000;
+const SKIP_SECONDS = 60; // a clip's usual length, for tapes without a stored timeline
+
+function TapePlayer({
+  render,
+  remoteLink,
+  onClose,
+}: {
+  render: RenderLibraryEntry;
+  /** Where a phone opens the remote ("" when this PC's address is unknown). */
+  remoteLink: string;
+  onClose: () => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement>(null);
   const [showOsd, setShowOsd] = useState(true);
   const [noSignal, setNoSignal] = useState(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+
+  const { connected, send } = useRemoteSocket("player", (message) => {
+    const video = videoRef.current;
+    if (!video || message.type !== "command") return;
+    const value = message.value ?? 0;
+    if (message.action === "play") void video.play().catch(() => {});
+    else if (message.action === "pause") video.pause();
+    else if (message.action === "seek") seekTo(video, value);
+    else if (message.action === "skip") seekTo(video, skipTarget(video.currentTime, value));
+    else if (message.action === "volume") {
+      video.volume = Math.max(0, Math.min(1, value));
+      video.muted = false;
+    } else if (message.action === "mute") video.muted = !video.muted;
+    report();
+  });
+
+  function seekTo(video: HTMLVideoElement, time: number) {
+    video.currentTime = Math.max(0, Math.min(video.duration || time, time));
+  }
+
+  /** The next clip, or back: to the start of this one first, then to the one before it. */
+  function skipTarget(time: number, direction: number) {
+    const starts = render.timeline.filter((entry) => entry.kind === "song").map((entry) => entry.start);
+    if (!starts.length) return time + Math.sign(direction) * SKIP_SECONDS;
+    if (direction > 0) return starts.find((start) => start > time + 0.5) ?? time;
+    return [...starts].reverse().find((start) => start < time - 3) ?? 0;
+  }
+
+  function report() {
+    const video = videoRef.current;
+    if (!video) return;
+    send({
+      render_id: render.render_id,
+      title: render.project_name,
+      time: video.currentTime,
+      duration: Number.isFinite(video.duration) ? video.duration : 0,
+      paused: video.paused,
+      volume: video.volume,
+      muted: video.muted,
+    });
+  }
+  const reportRef = useRef(report);
+  reportRef.current = report;
+  useEffect(() => {
+    if (!connected) return;
+    reportRef.current();
+    const timer = window.setInterval(() => reportRef.current(), REPORT_MS);
+    return () => window.clearInterval(timer);
+  }, [connected]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setShowOsd(false), 2200);
@@ -492,6 +573,11 @@ function TapePlayer({ render, onClose }: { render: RenderLibraryEntry; onClose: 
             </div>
           ) : (
             <video
+              ref={videoRef}
+              onPlay={report}
+              onPause={report}
+              onSeeked={report}
+              onVolumeChange={report}
               src={render.output_url}
               controls
               autoPlay
@@ -511,6 +597,11 @@ function TapePlayer({ render, onClose }: { render: RenderLibraryEntry; onClose: 
             PLAY ▶
           </span>
         </div>
+        {remoteLink ? (
+          <p className="type-body mt-3 hidden md:block">
+            Phone remote: open <span className="select-all text-magenta-text">{remoteLink}</span> on the same Wi-Fi.
+          </p>
+        ) : null}
       </div>
     </div>,
     document.body

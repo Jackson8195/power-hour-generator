@@ -9,11 +9,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.config import settings
-from app.core.security import resolve_managed_path, unlink_managed_file
+from app.core.security import resolve_managed_path
 from app.models.schemas import ClipDB, ClipStatus
 from app.api.clip_utils import remove_clip_analysis, save_clip_analysis
-from app.services.youtube import download_video
+from app.services.youtube import download_video, explain_download_error
 from app.services.audio_analysis import analyze_audio
+from app.services.clip_media import release_source
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/downloads", tags=["downloads"])
@@ -39,7 +40,8 @@ async def start_download(clip_id: int, db: AsyncSession = Depends(get_db)):
         return {"status": "already_downloading", "clip_id": clip_id}
 
     if clip.file_path:
-        unlink_managed_file(clip.file_path, settings.media_dir)
+        # Parts of one compilation share a source: only delete it when nobody else needs it.
+        await release_source(db, clip.file_path, clip.id)
         clip.file_path = ""
     remove_clip_analysis(clip.id)
 
@@ -85,7 +87,9 @@ async def _download_and_analyze(clip_id: int, youtube_id: str):
             clip.status = ClipStatus.ANALYZING
             await db.commit()
 
-            analysis = await analyze_audio(str(resolved_source))
+            analysis = await analyze_audio(
+                str(resolved_source), **({"heatmap": dl_result["heatmap"]} if dl_result.get("heatmap") else {})
+            )
             if not analysis.get("waveform") or float(analysis.get("duration", 0) or 0) <= 0:
                 raise RuntimeError("Audio analysis did not produce waveform data")
             clip.bpm = analysis.get("bpm")
@@ -94,6 +98,8 @@ async def _download_and_analyze(clip_id: int, youtube_id: str):
             clip.duration = float(analysis.get("duration", dl_result.get("duration", 0)) or 0)
             clip.start_time = 0.0
             clip.end_time = 0.0
+            clip.source_offset = 0.0
+            clip.source_height = dl_result.get("height") or 0
             clip.suggested_start = float(analysis.get("suggested_start", 0) or 0)
             clip.error_message = ""
 
@@ -105,7 +111,7 @@ async def _download_and_analyze(clip_id: int, youtube_id: str):
         except Exception as e:
             logger.error(f"Download/analysis failed for clip {clip_id}: {e}")
             clip.status = ClipStatus.ERROR
-            clip.error_message = DOWNLOAD_FAILURE_MESSAGE
+            clip.error_message = explain_download_error(e) or DOWNLOAD_FAILURE_MESSAGE
             await db.commit()
 
         finally:

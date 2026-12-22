@@ -11,7 +11,8 @@ logger = logging.getLogger(__name__)
 
 
 async def analyze_audio(
-    file_path: str, clip_duration: int = 60, segment_count: int = 1, music_likeness: float | None = None
+    file_path: str, clip_duration: int = 60, segment_count: int = 1, music_likeness: float | None = None,
+    heatmap: list[dict] | None = None,
 ) -> dict:
     """Analyze audio and produce recommendations for clip review.
 
@@ -19,6 +20,8 @@ async def analyze_audio(
     (used by the AI flow to cut several clips from one compilation video).
     ``music_likeness`` overrides the measured value (0.0 = score as speech/talk only, used
     by AI video transitions so a moment lands on a line rather than crowd noise).
+    ``heatmap`` is YouTube's "most replayed" curve as yt-dlp gives it; when there is one it
+    steers the picks, and it comes back cleaned up as ``replayed``.
 
     Returns:
         dict with keys:
@@ -32,7 +35,7 @@ async def analyze_audio(
             - segments: list[dict], up to ``segment_count`` non-overlapping ranges, best first
     """
     # Run CPU-intensive analysis in a thread pool
-    return await asyncio.to_thread(_analyze_sync, file_path, clip_duration, segment_count, music_likeness)
+    return await asyncio.to_thread(_analyze_sync, file_path, clip_duration, segment_count, music_likeness, heatmap)
 
 
 # Sources longer than this skip the second full-length beat_track pass for BPM.
@@ -70,7 +73,8 @@ def _load_audio(file_path: str, sr: int = ANALYSIS_SAMPLE_RATE) -> tuple[np.ndar
 
 
 def _analyze_sync(
-    file_path: str, clip_duration: int = 60, segment_count: int = 1, music_likeness: float | None = None
+    file_path: str, clip_duration: int = 60, segment_count: int = 1, music_likeness: float | None = None,
+    heatmap: list[dict] | None = None,
 ) -> dict:
     """Synchronous audio analysis (runs in thread pool)."""
     import librosa
@@ -90,10 +94,12 @@ def _analyze_sync(
                 "duration": round(duration, 2),
                 "waveform": _build_waveform(y),
                 "highlights": [{**full, "label": "Full track"}],
+                "replayed": clean_heatmap(heatmap, duration),
                 "segments": [full],
             }
 
-        features = _segment_features(y, sr, clip_duration, music_likeness)
+        replayed = clean_heatmap(heatmap, duration)
+        features = _segment_features(y, sr, clip_duration, music_likeness, replayed)
         music_likeness = features.music_likeness
         rhythmic = music_likeness >= 0.5
         # Long talk/compilation sources have many good moments: offer a few more to the reviewer.
@@ -107,7 +113,7 @@ def _analyze_sync(
         suggested_start = segment_scores[0]["start"] if segment_scores else 0.0
         suggested_end = segment_scores[0]["end"] if segment_scores else min(duration, clip_duration)
         if rhythmic:
-            suggested_end = min(duration, suggested_start + clip_duration)
+            suggested_end = segment_scores[0]["end"] if segment_scores else min(duration, clip_duration)
         if duration >= LONG_SOURCE_SECONDS:
             bpm = _tempo_from_onsets(features.onset_env, sr, features.hop_length)
         else:
@@ -124,6 +130,7 @@ def _analyze_sync(
             "highlights": segment_scores,
             "segments": segments,
             "music_likeness": round(music_likeness, 3),
+            "replayed": replayed,
         }
 
     except Exception as e:
@@ -142,6 +149,8 @@ def _analyze_sync(
 
 # Max distance a recommendation may move to land on a pause (non-rhythmic audio only).
 PAUSE_SNAP_SECONDS = 3.0
+# Max distance a song's end may move to land on a beat.
+BEAT_SNAP_SECONDS = 0.8
 # Max distance a non-music start may move to land on a content change (e.g. the next bit of
 # a compilation). Preferred over a plain pause: starting a clip at the top of a bit reads best.
 BOUNDARY_SNAP_SECONDS = 6.0
@@ -170,7 +179,8 @@ class _SegmentFeatures:
 
 
 def _segment_features(
-    y: np.ndarray, sr: int, clip_duration: int, likeness_override: float | None = None
+    y: np.ndarray, sr: int, clip_duration: int, likeness_override: float | None = None,
+    replayed: list[dict] | None = None,
 ) -> _SegmentFeatures:
     """Compute everything the window rankers need, once per source.
 
@@ -195,6 +205,8 @@ def _segment_features(
     if music_likeness < 1.0:
         activity = activity[:n] * _edge_weights(n, sr, hop_length, duration, clip_duration)
     score = music_likeness * party[:n] + (1.0 - music_likeness) * activity[:n]
+    if replayed:
+        score = _blend_replayed(score, replayed, sr, hop_length)
     frames_per_clip = int(clip_duration * sr / hop_length)
 
     if len(score) > frames_per_clip:
@@ -241,6 +253,10 @@ def _place_window(f: _SegmentFeatures, frame: int) -> tuple[float, float]:
     if not f.rhythmic:
         end = _snap_to_nearest(end, f.snap_times, PAUSE_SNAP_SECONDS)
         end = min(f.duration, max(end, start + f.clip_duration * 0.5))
+    else:
+        # Songs stop on a beat too, so the cut to the transition lands in time.
+        on_beat = _snap_to_nearest(end, f.snap_times, BEAT_SNAP_SECONDS)
+        end = min(f.duration, on_beat) if on_beat > start else end
     return start, end
 
 
@@ -450,16 +466,100 @@ def _compute_party_score(
     return 0.6 * rms_norm[:len(onset_norm)] + 0.4 * onset_norm[:len(rms_norm)]
 
 
-def _build_waveform(y: np.ndarray, bars: int = 160) -> list[float]:
-    """Build normalized waveform bars for a compact equalizer-style preview."""
+# One bar per quarter second, so the editor can zoom in, up to a limit for very long videos.
+WAVEFORM_BARS_PER_SECOND = 4
+MIN_WAVEFORM_BARS = 160
+MAX_WAVEFORM_BARS = 7200
+
+
+def shrink_waveform(waveform: list[float], bars: int) -> list[float]:
+    """``waveform`` in at most ``bars`` bars, keeping each bucket's peak."""
+    if len(waveform) <= bars:
+        return list(waveform)
+    edges = [i * len(waveform) // bars for i in range(bars + 1)]
+    return [max(waveform[a:b]) for a, b in zip(edges, edges[1:])]
+
+
+def slice_analysis(analysis: dict, start: float, end: float) -> dict:
+    """The analysis of ``start``..``end`` of the file, for a clip trimmed out of it."""
+    total = float(analysis.get("duration") or 0)
+    if total <= 0 or end <= start:
+        return {}
+    length = end - start
+    waveform = analysis.get("waveform") or []
+
+    def shift(regions: list[dict], shortest: float) -> list[dict]:
+        out = []
+        for region in regions:
+            a, b = max(0.0, region["start"] - start), min(length, region["end"] - start)
+            if b - a >= shortest:
+                out.append({**region, "start": round(a, 2), "end": round(b, 2)})
+        return out
+
+    return {
+        **{k: analysis.get(k) for k in ("bpm", "energy", "music_likeness")},
+        "duration": round(length, 2),
+        "suggested_start": max(0.0, float(analysis.get("suggested_start") or 0) - start),
+        "suggested_end": min(length, max(0.0, float(analysis.get("suggested_end") or 0) - start)),
+        "waveform": waveform[int(start / total * len(waveform)):max(1, round(end / total * len(waveform)))],
+        "highlights": shift(analysis.get("highlights") or [], 10.0),
+        "replayed": shift(analysis.get("replayed") or [], 0.1),
+    }
+
+
+def clean_heatmap(heatmap: list[dict] | None, duration: float) -> list[dict]:
+    """yt-dlp's ``heatmap`` as ``{start, end, value}`` with value 0-1, [] when it is unusable.
+
+    Every video "peaks" in its first moments simply because that is where playback starts, so
+    the opening bins are held to the level that follows them.
+    """
+    bins = []
+    for item in heatmap or []:
+        try:
+            a, b, v = float(item["start_time"]), float(item["end_time"]), float(item["value"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if b > a and a < duration:
+            bins.append([a, min(b, duration), max(0.0, v)])
+    if len(bins) < 10:
+        return []
+    opening = max(2, len(bins) // 25)
+    calm = bins[opening][2]
+    for item in bins[:opening]:
+        item[2] = min(item[2], calm)
+    low, high = min(b[2] for b in bins), max(b[2] for b in bins)
+    if high - low < 0.05:
+        return []  # flat: nobody has a favourite part
+    return [
+        {"start": round(a, 2), "end": round(b, 2), "value": round((v - low) / (high - low), 3)} for a, b, v in bins
+    ]
+
+
+REPLAYED_WEIGHT = 0.6
+
+
+def _blend_replayed(score: np.ndarray, replayed: list[dict], sr: int, hop_length: int) -> np.ndarray:
+    """Mix what people actually rewatch into the audio score (both on a 0-1 scale)."""
+    times = np.arange(len(score)) * hop_length / sr
+    centres = np.array([(b["start"] + b["end"]) / 2 for b in replayed])
+    curve = np.interp(times, centres, np.array([b["value"] for b in replayed]))
+    spread = float(score.max() - score.min()) or 1.0
+    return (1 - REPLAYED_WEIGHT) * (score - score.min()) / spread + REPLAYED_WEIGHT * curve
+
+
+def _build_waveform(y: np.ndarray, bars: int | None = None) -> list[float]:
+    """Build normalized waveform bars for the equalizer-style preview."""
     if len(y) == 0:
         return []
+    if bars is None:
+        seconds = len(y) / ANALYSIS_SAMPLE_RATE
+        bars = int(min(MAX_WAVEFORM_BARS, max(MIN_WAVEFORM_BARS, seconds * WAVEFORM_BARS_PER_SECOND)))
 
     chunks = np.array_split(np.abs(y), bars)
     values = np.array([float(np.sqrt(np.mean(chunk ** 2))) if len(chunk) else 0.0 for chunk in chunks])
     max_value = float(values.max() or 1.0)
     normalized = np.clip(values / max_value, 0.05, 1.0)
-    return [round(float(v), 4) for v in normalized]
+    return [round(float(v), 3) for v in normalized]
 
 
 def _snap_to_nearest(

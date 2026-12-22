@@ -61,6 +61,8 @@ async def apply_changeover_interleave(
                     "end_time": changeover.duration,
                     "title": changeover.label or "SHOT!",
                     "is_changeover": True,
+                    # Generated cards only have ticks and a cue: the song may play on under them.
+                    "own_audio": changeover.source_type not in ("default_shot", "ai_card"),
                 }
             )
     return interleaved
