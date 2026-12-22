@@ -273,9 +273,9 @@ def _write_texts(tmp_dir: Path, texts: dict[str, str]) -> None:
         shutil.copyfile(font, tmp_dir / FONT_NAME)
 
 
-def _countdown_texts() -> dict[str, str]:
+def _countdown_texts(label: str = "NEXT SHOT") -> dict[str, str]:
     texts = {f"corner_{n}.txt": str(n) for n in range(1, COUNTDOWN_SECONDS + 1)}
-    texts["corner_label.txt"] = "NEXT SHOT"
+    texts["corner_label.txt"] = label
     return texts
 
 
@@ -395,6 +395,176 @@ async def build_animated_card(
             *_ENCODE, str(output),
         ]
         await _run_ffmpeg(cmd, tmp, "animated card")
+    return duration
+
+
+# ─── intro: the title card that opens the power hour ─────────────────────────────
+
+INTRO_SECONDS = 8.0
+MIN_INTRO_SECONDS = 6.0
+MAX_INTRO_SECONDS = 15.0
+INTRO_HIT_SECONDS = 2.5  # how long a call word holds before song 1 (only when there is one)
+# The TV input label a VCR's blue screen shows before a tape plays. "▶ PLAY" (services/vcr.py)
+# takes the same corner when song 1 starts. Not "PAUSE": the picture is moving.
+INTRO_OSD = "AV 1"
+INTRO_FONT = ASSET_DIR.parent / "fonts" / "VT323-Regular.ttf"
+INTRO_FONT_NAME = "intro.ttf"
+INTRO_WRAP_CHARS = 16  # longer titles go on two lines
+# Optional call words. The default is none: the title holds, the corner 3·2·1 runs over the
+# last three seconds and song 1 starts on the cut (the user didn't like a word or a cheer).
+INTRO_HIT_WORDS = ("DRINK!", "CHEERS!", "SHOT!", "BOTTOMS UP!", "LET'S GO!")
+INTRO_HIT_TEXT = ""
+INTRO_SOUND = ""  # no cue by default; any recorded cue can be picked
+INTRO_COUNTDOWN_LABEL = "FIRST UP"
+
+
+def intro_length(duration: float) -> float:
+    """The intro's real length: clamped to the allowed range."""
+    return round(min(MAX_INTRO_SECONDS, max(MIN_INTRO_SECONDS, float(duration))), 2)
+
+
+def _intro_lines(title: str) -> list[str]:
+    """The title on one line, or on the two most even ones when it is long."""
+    words = title.split()
+    if len(title) <= INTRO_WRAP_CHARS or len(words) < 2:
+        return [title]
+    splits = [(" ".join(words[:i]), " ".join(words[i:])) for i in range(1, len(words))]
+    return list(min(splits, key=lambda pair: max(len(pair[0]), len(pair[1]))))
+
+
+def _intro_font(text: str) -> tuple[Path | None, float]:
+    """The font for the intro and its widest usual letter (in em). VT323 only covers Latin,
+    so any other script uses the system font the transitions use."""
+    latin = all(ord(ch) < 0x180 or ch in "–—‘’“”…•" for ch in text)
+    system = _find_font()
+    if INTRO_FONT.is_file() and (latin or system is None):
+        return INTRO_FONT, 0.42
+    return system, 0.72
+
+
+def intro_filter(
+    width: int, height: int, duration: float, fg: str, lines: list[str], subtitle: str,
+    hit_at: float | None, sound: str = "", recorded: bool = False, char_width: float = 0.42,
+    font: bool = True,
+) -> str:
+    """filter_complex for the intro: a VCR's blue screen. A soft blue glow drifts behind a
+    left-aligned glowing title and tagline, the input label sits top-left and a small
+    "FIRST UP 3·2·1" ticks bottom-right. Text comes from files in ffmpeg's cwd; ``lines`` and
+    ``subtitle`` are only measured here. ``hit_at`` None = no call word: the title holds."""
+    end = duration if hit_at is None else hit_at
+    count_at = max(0.0, end - COUNTDOWN_SECONDS)
+    font_opt = f":fontfile={INTRO_FONT_NAME}" if font else ""
+    d = _f(duration)
+    left, usable = int(width * 0.066), width * 0.868
+
+    def fit(chars: int, ratio: float) -> int:
+        return max(12, min(int(height * ratio), int(usable / (char_width * max(chars, 1)))))
+
+    def text(fname: str, size: int, color: str, x: int, y: int, start: float, stop: float, fade: float) -> str:
+        alpha = f":alpha='min(1,max(0,(t-{_f(start)})*{_f(fade)}))'" if fade else ""
+        return (
+            f"drawtext=textfile={fname}:expansion=none{font_opt}:fontsize={size}:fontcolor={color}:"
+            f"x={x}:y={y}:enable='between(t,{_f(start)},{_f(stop)})'{alpha}"
+        )
+
+    head = fit(max(len(line) for line in lines), 0.245 if len(lines) == 1 else 0.2)
+    sub = fit(len(subtitle), 0.07) if subtitle else 0
+    line_h = int(head * 0.82)
+    gap = int(height * 0.05)
+    y = (height - line_h * len(lines) - (gap + sub if subtitle else 0)) // 2
+    osd = int(height * 0.083)
+    glow_text = [text("osd.txt", osd, "white", int(width * 0.05), int(height * 0.07), 0, end, 0)]
+    for i in range(len(lines)):
+        glow_text.append(text(f"headline_{i}.txt", head, fg, left, y + i * line_h, 0.5, end, 2.5))
+    if subtitle:
+        glow_text.append(text(
+            "subline.txt", sub, "0x9FB4D8", left, y + line_h * len(lines) + gap, 1.2, end, 2,
+        ))
+    count, cy = int(height * 0.078), int(height * 0.85)
+    count_w = int(count * char_width)
+    number_x = int(width * 0.934) - count_w
+    label_x = number_x - count_w * (len(INTRO_COUNTDOWN_LABEL) + 2)
+    glow_text.append(text("corner_label.txt", count, "white", label_x, cy, count_at, end, 5))
+    for i in range(COUNTDOWN_SECONDS):
+        a = count_at + i
+        # stops a hair early: between() is inclusive and two numbers must never overlap
+        glow_text.append(text(
+            f"corner_{COUNTDOWN_SECONDS - i}.txt", count, "white", number_x, cy, a, a + 0.995, 0,
+        ))
+
+    glow = "exp(-(pow((X-30-T*2)/75,2)+pow((Y-70)/50,2)))"
+    finish = []
+    if hit_at is not None:
+        finish = [*_hit_word(hit_at, duration, width, height, fg, "h*0.47"), *_flash(hit_at, fg)]
+    shift = max(1, round(width / 640))
+    graph = [
+        # the glow is computed on a tiny frame and scaled up (a full-size geq is very slow)
+        f"color=c=black:s=160x90:r={FPS}:d={d},format=gbrp,"
+        f"geq=r='6+26*{glow}':g='9+34*{glow}':b='22+92*{glow}',"
+        f"scale={width}:{height}:flags=bicubic,noise=alls=7:allf=t,format=gbrp[bg]",
+        f"color=c=black:s={width}x{height}:r={FPS}:d={d},format=gbrp,"
+        + ",".join(glow_text)
+        + f",rgbashift=rh={shift}:bh=-{shift},split[sharp][soft]",
+        f"[soft]gblur=sigma={_f(height * 0.02)},colorlevels=romax=0.6:gomax=0.6:bomax=0.6[halo]",
+        "[sharp][halo]blend=all_mode=screen[lit]",
+        "[bg][lit]blend=all_mode=screen,"
+        + ",".join([_scanlines(), "vignette=PI/5", *finish, "format=yuv420p"])
+        + "[v]",
+        _aevalsrc(_ticks(count_at), duration, "a")
+        if hit_at is None
+        else _cue_audio("a", sound, hit_at, duration, count_at, False, 0 if recorded else None),
+    ]
+    return ";".join(graph)
+
+
+async def build_intro_card(
+    output_path: str,
+    title: str,
+    subtitle: str = "",
+    text_color: str = "#FFFFFF",
+    duration: float = INTRO_SECONDS,
+    resolution: str = "1280x720",
+    hit_text: str = INTRO_HIT_TEXT,
+    sound: str = INTRO_SOUND,
+) -> float:
+    """The intro (``intro_filter``). With no ``hit_text`` (the default) the title holds, the
+    countdown ticks and it cuts to song 1. With one, the word lands on a flash 2.5s before the
+    end, on the ``sound`` cue when one is picked ("" = only the thump). Returns its length."""
+    width, height = _size(resolution)
+    duration = intro_length(duration)
+    hit_at = duration - INTRO_HIT_SECONDS if hit_text else None
+    recorded = sound_file(usable_sound(sound)) if hit_text and sound else None
+    lines = _intro_lines(title or "POWER HOUR")
+    font, char_width = _intro_font("".join(lines) + subtitle)
+    output = Path(output_path).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="ph_intro_") as tmp:
+        texts = {
+            **{f"headline_{i}.txt": line for i, line in enumerate(lines)},
+            "osd.txt": INTRO_OSD,
+            **_countdown_texts(INTRO_COUNTDOWN_LABEL),
+        }
+        if subtitle:
+            texts["subline.txt"] = subtitle
+        if hit_text:
+            texts["hit.txt"] = hit_text
+        _write_texts(Path(tmp), texts)
+        if font:
+            shutil.copyfile(font, Path(tmp) / INTRO_FONT_NAME)
+        cmd = [settings.ffmpeg_path, "-y", "-hide_banner"]
+        if recorded:
+            cmd += ["-i", str(recorded.resolve())]
+        cmd += [
+            "-filter_complex",
+            intro_filter(
+                width, height, duration, _hex(text_color), lines, subtitle, hit_at, sound,
+                bool(recorded), char_width, font is not None,
+            ),
+            "-map", "[v]", "-map", "[a]", "-t", _f(duration),
+            *_ENCODE, str(output),
+        ]
+        await _run_ffmpeg(cmd, tmp, "intro card")
     return duration
 
 

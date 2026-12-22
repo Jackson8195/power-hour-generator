@@ -202,6 +202,52 @@ export interface ChangoverClip {
   raw_video_url: string;
 }
 
+// ─── Intro title card ────────────────────────────────────
+
+export interface Intro {
+  id: number;
+  project_id: number;
+  /** "ai" while it is still the AI build's draft; "manual" once the user edits it. */
+  origin: "manual" | "ai";
+  /** Off: kept, but renders skip it. */
+  enabled: boolean;
+  title: string;
+  subtitle: string;
+  /** A key of IntroCatalog.colors. */
+  text_color: string;
+  sound: string;
+  hit_text: string;
+  duration: number;
+  status: "building" | "ready" | "error";
+  error_message: string;
+  preview_url: string;
+}
+
+export interface IntroCatalog {
+  /** Color name -> "#RRGGBB". */
+  colors: Record<string, string>;
+  sounds: string[];
+  words: string[];
+  min_seconds: number;
+  max_seconds: number;
+  default_seconds: number;
+  /** "" = no cue. */
+  default_sound: string;
+  /** "" = no call word: the countdown cuts straight to song 1. */
+  default_word: string;
+  default_subtitle: string;
+  default_color: string;
+}
+
+export interface IntroSettings {
+  title: string;
+  subtitle: string;
+  text_color: string;
+  sound: string;
+  hit_text: string;
+  duration: number;
+}
+
 /** The AI generator's in-progress draft, shared by every device through the backend. */
 export interface AiSessionState {
   prompt: string;
@@ -216,6 +262,8 @@ export interface AiSessionState {
   transition_prompt: string;
   /** The call word for AI transitions ("" = no text). */
   drink_text: string;
+  /** Open the power hour with an AI-written intro title card. */
+  include_intro: boolean;
   /** A REVISE running on the playlist (either device follows it). */
   revise_job_id: string;
 }

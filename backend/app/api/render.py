@@ -21,6 +21,7 @@ from app.models.schemas import (
 from app.services.ffmpeg import RenderPipeline, extract_clip_segment
 from app.services.clip_media import finalize_project_media
 from app.services.changeover import apply_changeover_interleave
+from app.services.intro import apply_intro
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/render", tags=["render"])
@@ -109,6 +110,9 @@ async def start_render(
 
     # Interleave the project's changeover clip between songs, if one is ready
     clip_data = await apply_changeover_interleave(db, project_id, clip_data)
+    # Open with the project's intro title card (when one is built and switched on).
+    if request.include_intro:
+        clip_data = await apply_intro(db, project_id, clip_data)
 
     # Start render in background
     task = asyncio.create_task(_run_render(render_id, clip_data, str(output_path), request, project_id))
@@ -154,6 +158,7 @@ async def _run_render(
                 transition_type=request.transition_type,
                 include_countdown=request.include_countdown,
                 include_counter=request.include_counter,
+                vcr_start=request.vcr_start,
                 progress_callback=progress_callback,
                 on_encoder_selected=on_encoder_selected,
             )

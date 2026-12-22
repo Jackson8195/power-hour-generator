@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from app.core.config import settings
+from app.services.vcr import play_osd, vcr_audio_filter, vcr_graph
 
 logger = logging.getLogger(__name__)
 
@@ -340,6 +341,15 @@ def _counter_font() -> str:
     return text if text and ":" not in text and "'" not in text else ""
 
 
+def _osd_font() -> str:
+    """The intro's VCR font for "▶ PLAY", so it matches the intro's corner label. Same path
+    rule as ``_counter_font``, which is the fallback."""
+    from app.services.transition_fx import INTRO_FONT
+
+    text = INTRO_FONT.as_posix()
+    return text if INTRO_FONT.is_file() and ":" not in text and "'" not in text else _counter_font()
+
+
 def song_counter_filter(number: int, total: int, height: int, fontfile: str | None = None) -> str:
     """drawtext for the small "12 / 60" in the top-right corner (only integers reach ffmpeg)."""
     size = max(18, int(height * 0.045))
@@ -368,10 +378,13 @@ class RenderPipeline:
         progress_callback: Optional[Callable[[float], None]] = None,
         on_encoder_selected: Optional[Callable[[bool], None]] = None,
         include_counter: bool = True,
+        vcr_start: bool = True,
     ):
         self.clips = clips  # List of {file_path, start_time, end_time, title}
         # Song position ("12 / 60") in the top-right corner of every song (never transitions).
         self.include_counter = include_counter
+        # The VCR "tape start" (static -> tape distortion -> clear, "▶ PLAY") on song 1.
+        self.vcr_start = vcr_start
         mark_song_positions(self.clips)
         self.output_path = Path(output_path)
         self.width, self.height = map(int, resolution.split("x"))
@@ -457,6 +470,16 @@ class RenderPipeline:
             f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2:black,"
             "setsar=1"
         )
+        # Song 1 starts like a tape: the effect goes right after scaling, so the song's own
+        # overlays (counter, PLAY) stay crisp on top of the distortion.
+        vcr = (
+            vcr_graph(self.width, self.height, duration, "vcr_in", "vcr_out")
+            if self.vcr_start and clip.get("song_number") == 1 and not clip.get("is_changeover")
+            else ""
+        )
+        if vcr:
+            vf = f"{vf}[vcr_in];{vcr};[vcr_out]null"
+            af_filter = af_filter + "," + vcr_audio_filter(duration)
         # Changeover ("SHOT!") clips are interstitials between songs — they must not
         # get the per-song countdown/DRINK overlay. A song followed by a transition skips it
         # too: the transition does its own 3·2·1 + call word, and two countdowns back to back
@@ -471,6 +494,8 @@ class RenderPipeline:
                 vf = vf + "," + countdown_filter
         if self.include_counter and clip.get("song_number") and clip.get("song_total"):
             vf = vf + "," + song_counter_filter(clip["song_number"], clip["song_total"], self.height)
+        if vcr:
+            vf = vf + "," + play_osd(self.width, self.height, _osd_font(), duration)
         # Last, so the countdown overlay dips to black with the picture.
         fade_v, fade_a = edge_fades(duration)
         if fade_v:

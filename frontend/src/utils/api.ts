@@ -19,6 +19,9 @@ import type {
   RenderLibraryEntry,
   CastDevice,
   ChangoverClip,
+  Intro,
+  IntroCatalog,
+  IntroSettings,
 } from "./types";
 
 const BASE = "";
@@ -222,6 +225,8 @@ export async function approveAutoGenerateProposal(
     aiTransitionPrompt?: string;
     /** The user's call word for transitions the AI creates during the build. */
     aiTransitionText?: string;
+    /** Build an AI-written intro title card (an editable draft). */
+    includeIntro?: boolean;
   } = {}
 ): Promise<AutoGenerateApproval> {
   return request(`/api/auto-generate/proposals/${proposalId}/approve`, {
@@ -235,6 +240,7 @@ export async function approveAutoGenerateProposal(
       ai_transitions_reviewed: opts.aiTransitionsReviewed ?? false,
       ai_transition_prompt: opts.aiTransitionPrompt ?? "",
       ai_transition_text: opts.aiTransitionText ?? null,
+      include_intro: opts.includeIntro ?? true,
     }),
   });
 }
@@ -378,6 +384,8 @@ export async function startRender(
     resolution?: string;
     transition_type?: string;
     include_countdown?: boolean;
+    /** Open with the project's intro title card (when one is built and switched on). */
+    include_intro?: boolean;
     /** After a good render, trim clips still on their full source and delete the sources. */
     finalize_sources?: boolean;
   }
@@ -587,6 +595,33 @@ export async function setAiTransitionText(
 
 export async function deleteAiTransition(projectId: number, rowId: number): Promise<void> {
   return request(`/api/ai-transitions/${projectId}/${rowId}`, { method: "DELETE" });
+}
+
+// ─── Intro title card ────────────────────────────────────
+
+export async function getIntroCatalog(): Promise<IntroCatalog> {
+  return request("/api/intro/catalog");
+}
+
+export async function getIntro(projectId: number): Promise<Intro | null> {
+  const body = await request<{ intro: Intro | null }>(`/api/intro/${projectId}`);
+  return body.intro;
+}
+
+/** Create or change the intro; it rebuilds in the background (status "building"). */
+export async function saveIntro(projectId: number, settings: IntroSettings): Promise<Intro> {
+  return request(`/api/intro/${projectId}`, { method: "PUT", body: JSON.stringify(settings) });
+}
+
+export async function setIntroEnabled(projectId: number, enabled: boolean): Promise<Intro> {
+  return request(`/api/intro/${projectId}/enabled`, {
+    method: "PATCH",
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export async function deleteIntro(projectId: number): Promise<void> {
+  return request(`/api/intro/${projectId}`, { method: "DELETE" });
 }
 
 export async function getChangoverClip(projectId: number): Promise<ChangoverClip | null> {

@@ -224,7 +224,7 @@ def _fallback_specs(count: int, sources: str) -> list[TransitionSpec]:
     """Used when planning fails: a few distinct generated cards so the cycle still varies."""
     variants = [
         {"headline": "GET READY", "hit_text": "SHOT!", "sound": "can", "text_color": "yellow", "bg_color": "black"},
-        {"headline": "NEXT SONG", "hit_text": "DRINK!", "sound": "clink", "text_color": "pink", "bg_color": "navy"},
+        {"headline": "NEXT UP", "hit_text": "DRINK!", "sound": "clink", "text_color": "pink", "bg_color": "navy"},
         {"headline": "LAST CALL", "hit_text": "CHEERS!", "sound": "cheer", "text_color": "cyan", "bg_color": "maroon"},
         {"headline": "NO MERCY", "hit_text": "BOTTOMS UP!", "sound": "pop", "text_color": "green", "bg_color": "black"},
     ]
@@ -259,7 +259,7 @@ async def plan_transitions(
     avoid = ""
     if avoid_titles:
         listed = "; ".join(_clean_text(t, 80) for t in avoid_titles[:40])
-        avoid = f" These songs are already in the playlist, never search for them or their performances: {listed}."
+        avoid = f" These are already in the playlist, never search for them or their performances: {listed}."
     already = ""
     if avoid_labels:
         listed = "; ".join(_clean_text(t, 60) for t in avoid_labels[:MAX_COUNT * 2])
@@ -278,7 +278,7 @@ async def plan_transitions(
             {
                 "role": "system",
                 "content": (
-                    "You design the changeovers that play between songs in a drinking-game 'power hour' "
+                    "You design the changeovers that play between the songs and video clips in a drinking-game 'power hour' "
                     "video. Each one shows a small 3-2-1 countdown in the corner and ends on a big call "
                     "word (like DRINK!) with a sound cue telling everyone to drink. A transition is either "
                     "an art card (a full-screen illustration with the call word) or a short funny video "
@@ -468,7 +468,7 @@ def choose_youtube_candidates(
 
 TRANSITION_REVIEW_PROMPT = (
     "You check YouTube search results for a drinking-game power hour TRANSITION: a few seconds of a "
-    "funny, recognizable, non-music moment that plays between songs. You get the power hour's theme "
+    "funny, recognizable, non-music moment that plays between the hour's videos. You get the power hour's theme "
     "and the user's direction for the transitions, the moment wanted, and numbered results with their "
     "real title, channel and length. Reject a result when its title or channel shows it does not fit: "
     "a different show, franchise or competition than the one named (even with shared judges or hosts, "

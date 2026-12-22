@@ -7,12 +7,13 @@ from pathlib import Path
 from sqlalchemy import select
 
 from app.core.database import async_session
-from app.models.schemas import ClipDB, ClipStatus, RenderDB, RenderStatus
+from app.models.schemas import ClipDB, ClipStatus, IntroDB, RenderDB, RenderStatus
 
 logger = logging.getLogger(__name__)
 
 INTERRUPTED_CLIP_MESSAGE = "Download or analysis was interrupted by a restart. Try again."
 INTERRUPTED_RENDER_MESSAGE = "Render was interrupted by a restart."
+INTERRUPTED_INTRO_MESSAGE = "Building the intro was interrupted by a restart. Build it again."
 
 
 async def recover_interrupted_jobs() -> None:
@@ -42,6 +43,13 @@ async def recover_interrupted_jobs() -> None:
             render.completed_at = datetime.utcnow()
             if render.output_path:
                 Path(render.output_path).unlink(missing_ok=True)
+
+        intros = (
+            await db.execute(select(IntroDB).where(IntroDB.status == "building"))
+        ).scalars().all()
+        for intro in intros:
+            intro.status = "error"
+            intro.error_message = INTERRUPTED_INTRO_MESSAGE
 
         await db.commit()
 

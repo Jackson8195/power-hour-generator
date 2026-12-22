@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   PanelLeftClose,
   PanelLeftOpen,
+  Clapperboard,
   Film,
   Lock,
   LockOpen,
@@ -44,6 +45,11 @@ const PROMPT_MAX_LENGTH = 4000;
 
 type TransitionMode = "default" | "ai" | "custom";
 type AiTransitionSources = "cards" | "youtube" | "both";
+
+const INTRO_OPTIONS: { value: "on" | "off"; label: string }[] = [
+  { value: "on", label: "INTRO" },
+  { value: "off", label: "NONE" },
+];
 
 const TRANSITION_OPTIONS: { value: TransitionMode; label: string; pink?: boolean }[] = [
   { value: "default", label: "DEFAULT SHOT" },
@@ -107,6 +113,8 @@ export default function AutoGeneratePage() {
   const [transitionPrompt, setTransitionPrompt] = useState("");
   // The call word at the end of each AI transition ("" = no text).
   const [drinkText, setDrinkText] = useState("DRINK!");
+  // Open the power hour with an AI-written intro title card (editable on the project page).
+  const [includeIntro, setIncludeIntro] = useState(true);
   const [aiReview, setAiReview] = useState<{ ready: number; busy: boolean }>({ ready: 0, busy: false });
   // A playlist being generated (saved to the shared draft so the other device can follow it).
   const [proposalJobId, setProposalJobId] = useState("");
@@ -138,9 +146,10 @@ export default function AutoGeneratePage() {
       transition_project_id: transitionProjectId,
       transition_prompt: transitionPrompt,
       drink_text: drinkText,
+      include_intro: includeIntro,
       revise_job_id: reviseJobId,
     }),
-    [prompt, mode, projectName, proposal, proposalJobId, transitionMode, aiTransitionCount, aiTransitionSources, transitionProjectId, transitionPrompt, drinkText, reviseJobId]
+    [prompt, mode, projectName, proposal, proposalJobId, transitionMode, aiTransitionCount, aiTransitionSources, transitionProjectId, transitionPrompt, drinkText, includeIntro, reviseJobId]
   );
 
   /** Apply what the server holds (from this device's last save or the other device's). */
@@ -170,6 +179,7 @@ export default function AutoGeneratePage() {
     setTransitionProjectId(d.transition_project_id);
     setTransitionPrompt(d.transition_prompt);
     setDrinkText(d.drink_text ?? "DRINK!");
+    setIncludeIntro(d.include_intro ?? true);
     setReviseJobId(d.revise_job_id ?? "");
   }, []);
 
@@ -408,10 +418,10 @@ export default function AutoGeneratePage() {
         // the proposal, so reviewed/custom transitions survive a song swap.
         setProposal(status.proposal);
       } else {
-        throw new Error(status?.error_message || "Failed to replace song");
+        throw new Error(status?.error_message || "Failed to replace this pick");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to replace song");
+      setError(err instanceof Error ? err.message : "Failed to replace this pick");
     } finally {
       setReplacingSlots((prev) => ({ ...prev, [slotIndex]: false }));
     }
@@ -457,6 +467,7 @@ export default function AutoGeneratePage() {
         aiTransitionsReviewed: transitionMode === "ai" && aiReview.ready > 0,
         aiTransitionPrompt: transitionMode === "ai" ? transitionPrompt : "",
         aiTransitionText: transitionMode === "ai" ? drinkText.trim() : undefined,
+        includeIntro,
       });
       const nextJob = { jobId: result.job_id, projectId: result.project_id };
       window.localStorage.setItem(ACTIVE_AI_JOB_KEY, JSON.stringify(nextJob));
@@ -691,7 +702,7 @@ export default function AutoGeneratePage() {
                                 </select>
                               </label>
                               <p className="type-body sm:col-span-2">
-                                Cards + YouTube alternates the two. Video moments never reuse a song from the playlist; one that can't be fetched falls back to a drink-art card.
+                                Cards + YouTube alternates the two. Video moments never reuse anything from the playlist; one that can't be fetched falls back to a drink-art card.
                               </p>
                               {transitionProjectId !== null && (
                                 <div className="sm:col-span-2">
@@ -717,6 +728,30 @@ export default function AutoGeneratePage() {
                             <ChangeoverBuilder projectId={transitionProjectId} />
                           </div>
                         )}
+                      </div>
+
+                      {/* Intro title card */}
+                      <div className="mt-5 border border-phosphor/14 bg-crt-panel/60 p-4">
+                        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                          <div className="flex items-start gap-3">
+                            <Clapperboard className="mt-0.5 h-4 w-4 shrink-0 text-magenta-soft" />
+                            <div>
+                              <p className="font-retro text-lg tracking-[0.18em] text-zinc-200">INTRO TITLE CARD</p>
+                              <p className="mt-1 type-body">
+                                {includeIntro
+                                  ? "The AI writes a title for this power hour and builds a card that counts into the first video. You can change it on the project page before rendering."
+                                  : "No intro: the power hour starts on the first video. You can still add one on the project page."}
+                              </p>
+                            </div>
+                          </div>
+                          <SegmentedControl
+                            label="Intro title card"
+                            options={INTRO_OPTIONS}
+                            value={includeIntro ? "on" : "off"}
+                            onChange={(value) => setIncludeIntro(value === "on")}
+                            className="w-full shrink-0 sm:w-[14rem]"
+                          />
+                        </div>
                       </div>
 
                       {/* Revise the picks without redoing the prompt */}
@@ -939,7 +974,7 @@ export default function AutoGeneratePage() {
                                   </div>
                                 </div>
                                 <p className="mt-2 type-body">
-                                  A comment steers the AI. A song or video you name exactly is used without the off-topic
+                                  A comment steers the AI. A video you name exactly is used without the off-topic
                                   check, and a YouTube link is used as-is.
                                 </p>
                               </form>
@@ -957,7 +992,7 @@ export default function AutoGeneratePage() {
                             GENERATING PLAYLIST...
                           </p>
                           <p className="mt-3 max-w-md type-body">
-                            The AI is planning songs and the app is resolving them to real music videos.
+                            The AI is planning the playlist and the app is matching each pick to a real video.
                           </p>
                         </>
                       ) : (

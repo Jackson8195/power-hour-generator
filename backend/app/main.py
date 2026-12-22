@@ -14,7 +14,7 @@ from app.core.version import APP_VERSION
 from app.core.database import init_db
 from app.core.recovery import recover_interrupted_jobs
 from app.core.storage import migrate_storage_layout
-from app.api import search, downloads, clips, projects, render, cast, auto_generate, changeover, ai_transitions
+from app.api import search, downloads, clips, projects, render, cast, auto_generate, changeover, ai_transitions, intro
 
 logging.basicConfig(level=logging.INFO)
 # HTTP client request lines include full URLs, and YouTube Data API URLs carry the API key.
@@ -76,6 +76,7 @@ app.include_router(cast.router)
 app.include_router(auto_generate.router)
 app.include_router(changeover.router)
 app.include_router(ai_transitions.router)
+app.include_router(intro.router)
 
 
 @app.get("/api/health")

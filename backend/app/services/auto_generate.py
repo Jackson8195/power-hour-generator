@@ -789,11 +789,32 @@ async def _create_ai_transitions_step(job_id: str, project_id: int, request: AiT
         logger.error("AI transition step failed for project %s: %s", project_id, exc)
 
 
+async def _create_intro_step(job_id: str, project_id: int, prompt: str) -> None:
+    """Build the AI's intro title card as an editable draft. A failure never fails the build."""
+    from app.core.database import async_session
+    from app.services.intro import create_ai_intro
+
+    await job_store.update(
+        job_id,
+        phase="processing",
+        progress=90.0,
+        current_step="Creating the intro",
+        current_title="",
+        current_artist="",
+    )
+    try:
+        async with async_session() as db:
+            await create_ai_intro(db, project_id, prompt)
+    except Exception as exc:
+        logger.error("Intro step failed for project %s: %s", project_id, exc)
+
+
 def start_auto_process_queue(
     job_id: str,
     project_id: int,
     clip_ids: Iterable[int],
     transitions: AiTransitionRequest | None = None,
+    intro_prompt: str | None = None,
 ) -> asyncio.Task:
     """Start sequential processing for a newly approved AI playlist."""
 
@@ -827,6 +848,8 @@ def start_auto_process_queue(
 
         if transitions:
             await _create_ai_transitions_step(job_id, project_id, transitions)
+        if intro_prompt is not None:
+            await _create_intro_step(job_id, project_id, intro_prompt)
 
         # Every build stops here: the user checks each AI pick on the project page and
         # renders from there (nothing is trimmed or rendered automatically).

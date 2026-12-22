@@ -213,7 +213,7 @@ async def create_project_for_proposal(
 
     unresolved = [item for item in proposal.items if item.status != "resolved"]
     if unresolved:
-        raise HTTPException(status_code=400, detail="Proposal still has unresolved songs")
+        raise HTTPException(status_code=400, detail="Proposal still has unresolved picks")
 
     try:
         project_id, clip_ids = await _create_project_and_clips(db, proposal, payload.project_name)
@@ -240,7 +240,7 @@ async def approve_proposal(
 
     unresolved = [item for item in proposal.items if item.status != "resolved"]
     if unresolved:
-        raise HTTPException(status_code=400, detail="Proposal still has unresolved songs")
+        raise HTTPException(status_code=400, detail="Proposal still has unresolved picks")
 
     try:
         if payload.project_id is not None:
@@ -304,7 +304,10 @@ async def approve_proposal(
                 await ensure_default_changeover(db, project_id)
 
         job = await create_auto_generate_job(project_id, len(clip_ids))
-        start_auto_process_queue(job.job_id, project_id, clip_ids, transitions=ai_transitions)
+        start_auto_process_queue(
+            job.job_id, project_id, clip_ids, transitions=ai_transitions,
+            intro_prompt=proposal.prompt if payload.include_intro else None,
+        )
         # The draft is now a running build: clear it so no device offers to resume it.
         await ai_session_store.reset()
         return AutoGenerateApprovalResponse(project_id=project_id, job_id=job.job_id, clip_ids=clip_ids)

@@ -246,7 +246,7 @@ def test_approve_keeps_reviewed_transitions_and_resyncs_swapped_songs(client, db
 
     started = []
     monkeypatch.setattr(ag_api, "start_auto_process_queue",
-                        lambda job_id, project_id, clip_ids, transitions=None: started.append((clip_ids, transitions)))
+                        lambda job_id, project_id, clip_ids, transitions=None, **_: started.append((clip_ids, transitions)))
     proposal = _proposal(["aaa", "bbb"])
     asyncio.run(ag.proposal_store.save(proposal))
     project_id = client.post(f"/api/auto-generate/proposals/{proposal.proposal_id}/project",
@@ -277,7 +277,7 @@ def test_approve_without_review_still_generates_during_the_build(client, monkeyp
 
     started = []
     monkeypatch.setattr(ag_api, "start_auto_process_queue",
-                        lambda job_id, project_id, clip_ids, transitions=None: started.append(transitions))
+                        lambda job_id, project_id, clip_ids, transitions=None, **_: started.append(transitions))
     proposal = _proposal(["ddd"])
     asyncio.run(ag.proposal_store.save(proposal))
     resp = client.post(f"/api/auto-generate/proposals/{proposal.proposal_id}/approve", json={

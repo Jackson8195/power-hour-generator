@@ -57,6 +57,7 @@ import {
 import clsx from "clsx";
 import CrtStaticText from "../components/CrtStaticText";
 import ChangeoverBuilder from "../components/ChangeoverBuilder";
+import IntroBuilder from "../components/IntroBuilder";
 import AiTransitionReview from "../components/AiTransitionReview";
 import WaveformRangeEditor from "../components/WaveformRangeEditor";
 import { formatTime } from "../utils/time";
@@ -106,6 +107,8 @@ export default function ProjectPage() {
   usePageCrumb(project?.name);
   // AI transitions made by the AI build: reviewable here too (trim, text) until the render.
   const [hasAiTransitions, setHasAiTransitions] = useState(false);
+  // The AI build wrote the intro title and nobody has edited it yet.
+  const [aiIntro, setAiIntro] = useState(false);
   const [transitionPrompt, setTransitionPrompt] = useState("");
   const [drinkText, setDrinkText] = useState("DRINK!");
 
@@ -382,7 +385,7 @@ export default function ProjectPage() {
       body: (
         <>
           This cuts the final clip ({formatTime(draft.start)} to {formatTime(draft.end)}) and deletes the full source
-          download. To change the range afterwards you would have to download the song again.
+          download. To change the range afterwards you would have to download the video again.
         </>
       ),
       confirmLabel: "TRIM IT",
@@ -637,6 +640,7 @@ export default function ProjectPage() {
                 {sourceClips.length} clip{sourceClips.length === 1 ? " has" : "s have"} a range pre-selected on the full
                 video (the AI&apos;s pick, or one you saved). Open REVIEW CLIPS to check each one and drag the window
                 wherever you like; rendering trims them to these ranges.
+                {aiIntro ? " The AI also wrote the INTRO title card below: check its title too." : ""}
               </p>
             </div>
           ) : null}
@@ -658,6 +662,13 @@ export default function ProjectPage() {
               </div>
             </div>
           ) : null}
+
+          {/* Intro title card (before song 1) */}
+          <IntroBuilder
+            projectId={projectId}
+            projectName={project.name}
+            onIntroChange={(intro) => setAiIntro(intro?.origin === "ai")}
+          />
 
           {/* Shot notification (changeover) builder */}
           <ChangeoverBuilder projectId={projectId} />
@@ -770,7 +781,7 @@ export default function ProjectPage() {
               </div>
             ) : (
               <div className="retro-panel px-4 py-4 type-body">
-                Add a few songs and this section will start surfacing more picks from the same artists.
+                Add a few videos and this section will start surfacing more picks from the same artists.
               </div>
             )}
           </div>
@@ -787,7 +798,7 @@ export default function ProjectPage() {
                     textClassName="font-retro text-3xl tracking-[0.2em] text-magenta-soft/85"
                   />
                   <p className="mt-4 type-body">
-                    Search and add songs to begin the review flow.
+                    Search and add videos to begin the review flow.
                   </p>
                 </div>
               ) : (
@@ -1070,7 +1081,7 @@ function ClipReviewCard({
 
       {clip.status === "ready" && committedClip && (
         <p className="px-4 pb-4 type-body">
-          This clip is already trimmed. Replace or delete it to change the song selection.
+          This clip is already trimmed. Replace or delete it to change the selection.
         </p>
       )}
 

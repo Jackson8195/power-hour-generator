@@ -6,12 +6,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.changeover import delete_changeover_media_files
+from app.services.intro import delete_intro_files
 from app.api.clip_utils import remove_clip_analysis, serialize_clip
 from app.core.database import get_db
 from app.core.config import settings
 from app.core.security import unlink_managed_file
 from app.models.schemas import (
-    ChangoverClipDB, ProjectDB, ClipDB, RenderDB, ProjectCreate, ProjectResponse, ProjectDetail,
+    ChangoverClipDB, IntroDB, ProjectDB, ClipDB, RenderDB, ProjectCreate, ProjectResponse, ProjectDetail,
 )
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
@@ -104,6 +105,12 @@ async def delete_project(project_id: int, db: AsyncSession = Depends(get_db)):
     )
     for changeover_row in changeover_result.scalars().all():
         await db.delete(changeover_row)
+
+    # The intro title card isn't a cascading relationship either.
+    delete_intro_files(project_id)
+    intro_result = await db.execute(select(IntroDB).where(IntroDB.project_id == project_id))
+    for intro_row in intro_result.scalars().all():
+        await db.delete(intro_row)
 
     await db.delete(project)
     return {"status": "deleted", "project_id": project_id}

@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Enum, Text
+from sqlalchemy import Boolean, Column, Integer, String, Float, DateTime, ForeignKey, Enum, Text
 from sqlalchemy.orm import relationship
 
 from app.core.database import Base
@@ -192,6 +192,10 @@ class RenderRequest(BaseModel):
     # After a successful render, trim every clip still on its full source to its saved range
     # and delete the sources (the AI build's review flow). Off: sources are left as they are.
     finalize_sources: bool = False
+    # Play the project's intro title card (when one is built and switched on) before song 1.
+    include_intro: bool = True
+    # Start song 1 like pressing PLAY on a VCR: static, tape distortion, "▶ PLAY" (services/vcr.py).
+    vcr_start: bool = True
 
 
 class RenderProgress(BaseModel):
@@ -286,6 +290,59 @@ class ChangoverClipResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class IntroDB(Base):
+    """The title card that opens a power hour (one per project per ``kind``; only "intro" so
+    far, the column leaves room for an outro). Built by ``build_intro_card``."""
+
+    __tablename__ = "intros"
+
+    id            = Column(Integer, primary_key=True, autoincrement=True)
+    project_id    = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
+    kind          = Column(String(10), default="intro", nullable=False)
+    origin        = Column(String(10), default="manual", nullable=False)  # manual | ai
+    enabled       = Column(Boolean, default=True, nullable=False)
+    title         = Column(String(100), default="")
+    subtitle      = Column(String(100), default="")
+    text_color    = Column(String(20), default="white")  # a PALETTE key
+    sound         = Column(String(20), default="")  # "" = no cue
+    hit_text      = Column(String(30), default="")  # "" = no call word, cut to song 1
+    duration      = Column(Float, default=8.0)
+    output_path   = Column(String(500), default="")
+    status        = Column(String(20), default="building")  # building | ready | error
+    error_message = Column(Text, default="")
+    created_at    = Column(DateTime, default=datetime.utcnow)
+    updated_at    = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class IntroSaveRequest(BaseModel):
+    title: str = Field(default="", max_length=200)
+    subtitle: str = Field(default="", max_length=200)
+    text_color: str = Field(default="white", max_length=20)
+    sound: str = Field(default="", max_length=20)
+    hit_text: str = Field(default="", max_length=30)
+    duration: float = Field(default=8.0, ge=1, le=60)
+
+
+class IntroEnabledRequest(BaseModel):
+    enabled: bool
+
+
+class IntroResponse(BaseModel):
+    id: int
+    project_id: int
+    origin: str
+    enabled: bool
+    title: str
+    subtitle: str
+    text_color: str
+    sound: str
+    hit_text: str
+    duration: float
+    status: str
+    error_message: str
+    preview_url: str = ""
+
+
 class AutoGenerateProposalCreate(BaseModel):
     prompt: str = Field(..., min_length=3, max_length=PROMPT_MAX_LENGTH)
     # "music"  = songs only (music-category search + ranking)
@@ -338,6 +395,8 @@ class AutoGenerateProposalApproveRequest(BaseModel):
     ai_transition_prompt: str = Field(default="", max_length=1000)
     # The user's call word for AI transitions generated during the build (None: the AI picks).
     ai_transition_text: Optional[str] = Field(default=None, max_length=48)
+    # Build an intro title card (AI-written title, editable on the project page) during the build.
+    include_intro: bool = True
 
 
 class AiSessionState(BaseModel):
@@ -356,6 +415,8 @@ class AiSessionState(BaseModel):
     transition_project_id: Optional[int] = None
     transition_prompt: str = Field(default="", max_length=1000)
     drink_text: str = Field(default="DRINK!", max_length=48)
+    # Open the power hour with an AI-written intro title card.
+    include_intro: bool = True
     # A REVISE running on the playlist (either device shows it and picks up the result).
     revise_job_id: str = Field(default="", max_length=64)
 
