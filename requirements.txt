@@ -8,7 +8,8 @@ sqlalchemy[asyncio]>=2.0.35
 aiosqlite>=0.20.0
 
 # YouTube/Video
-yt-dlp
+# deno + yt-dlp's solver scripts: YouTube refuses many downloads (HTTP 403) without them.
+yt-dlp[default,deno]
 
 # Audio analysis — librosa & soundfile installed via conda, not pip
 # Run: conda install librosa -c conda-forge

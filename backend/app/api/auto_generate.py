@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.clip_utils import AI_PROJECT_PREFIX
 from app.core.database import get_db
 from app.models.schemas import (
     AiSessionResponse,
@@ -136,7 +137,7 @@ async def _create_project_and_clips(
     """
     project = ProjectDB(
         name=(project_name or proposal.normalized_prompt[:255]).strip() or "AI Power Hour",
-        description=f"AI generated from prompt: {proposal.normalized_prompt}",
+        description=f"{AI_PROJECT_PREFIX}{proposal.normalized_prompt}",
     )
     db.add(project)
     await db.flush()

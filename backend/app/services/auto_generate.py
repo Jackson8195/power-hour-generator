@@ -620,6 +620,9 @@ async def auto_process_source(
                     on_wait=lambda delay: progress(
                         0, f"Network down, retrying download in {delay}s", 0.12
                     ),
+                    on_retry=lambda attempt, attempts: progress(
+                        0, f"YouTube refused, trying again ({attempt} of {attempts})", 0.12
+                    ),
                 )
                 resolved_source = resolve_managed_path(dl_result["file_path"], settings.media_dir)
                 if not resolved_source or not resolved_source.exists():
@@ -723,11 +726,11 @@ def _is_network_error(exc: BaseException) -> bool:
     return any(marker in text for marker in _NETWORK_ERROR_MARKERS)
 
 
-async def _download_with_network_retry(youtube_id: str, file_stem: str, on_wait=None) -> dict:
+async def _download_with_network_retry(youtube_id: str, file_stem: str, on_wait=None, on_retry=None) -> dict:
     """download_video, but a network outage waits and retries instead of failing the clip."""
     for delay in (*NETWORK_RETRY_DELAYS, None):
         try:
-            return await download_video(youtube_id, file_stem=file_stem)
+            return await download_video(youtube_id, file_stem=file_stem, on_retry=on_retry)
         except Exception as exc:
             if delay is None or not _is_network_error(exc):
                 raise
@@ -739,6 +742,18 @@ async def _download_with_network_retry(youtube_id: str, file_stem: str, on_wait=
                 await on_wait(delay)
             await asyncio.sleep(delay)
     raise RuntimeError("unreachable")
+
+
+async def _was_refused(clip_ids: list[int]) -> bool:
+    """Every one of these clips failed because YouTube refused the download."""
+    from app.core.database import async_session
+    from app.models.schemas import ClipDB, ClipStatus
+    from sqlalchemy import select
+
+    async with async_session() as db:
+        clips = (await db.execute(select(ClipDB).where(ClipDB.id.in_(clip_ids)))).scalars().all()
+    refused = explain_download_error("http error 403")
+    return bool(clips) and all(c.status == ClipStatus.ERROR and c.error_message == refused for c in clips)
 
 
 def _enough_ready_to_render(ready: int, total: int) -> bool:
@@ -848,6 +863,16 @@ def start_auto_process_queue(
                 total_clips=len(clip_list),
             )
             processed += len(group)
+
+        # What YouTube kept refusing gets one more round: by now minutes have passed.
+        for group in groups:
+            if await _was_refused(group):
+                ready_count += await auto_process_source(
+                    clip_ids=group,
+                    job_id=job_id,
+                    first_index=len(clip_list) - len(group),
+                    total_clips=len(clip_list),
+                )
 
         if ready_count == 0:
             await _mark_job_error(job_id, "No clips finished processing, so there is nothing to review.")

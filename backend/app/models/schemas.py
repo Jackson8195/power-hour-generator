@@ -100,6 +100,7 @@ class RenderDB(Base):
     progress = Column(Float, default=0.0)  # 0-100
     resolution = Column(String(20), default="1920x1080")
     timeline = Column(Text, default="")  # JSON: what plays when (services/timeline.describe)
+    title = Column(String(100), default="")  # the tape's own name; "" = the project's name
     error_message = Column(Text, default="")
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
@@ -220,6 +221,8 @@ class ProjectResponse(BaseModel):
 
 class ProjectDetail(ProjectResponse):
     clips: list[ClipResponse] = []
+    # {"done", "total"} while the last render is trimming its clips; no new render until then.
+    cleanup: Optional[dict[str, int]] = None
 
 
 MAX_RULES = 10
@@ -277,10 +280,23 @@ class RenderProgress(BaseModel):
     gpu_active: bool = False  # True when this render is using GPU (NVENC) encoding
 
 
+class TapeRename(BaseModel):
+    title: str = Field(..., max_length=100)
+
+    @field_validator("title")
+    @classmethod
+    def _clean_title(cls, value: str) -> str:
+        cleaned = " ".join("".join(c if c.isprintable() else " " for c in value).split())
+        if not cleaned:
+            raise ValueError("A tape needs a name")
+        return cleaned
+
+
 class RenderLibraryEntry(BaseModel):
     render_id: int
     project_id: int
     project_name: str
+    title: str  # what the tape is called: its own name, else the project's
     output_url: str
     # Same file, served as an attachment so other devices save it.
     download_url: str = ""

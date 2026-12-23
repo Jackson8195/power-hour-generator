@@ -180,6 +180,7 @@ def test_shared_source_survives_until_the_last_part_is_trimmed(client, make_clip
 def test_build_stops_for_review_instead_of_rendering(monkeypatch, make_clip, db):
     """Every AI build ends in the "review" phase: nothing is rendered automatically."""
     clip_ids = [make_clip(f"v{i}", position=i) for i in range(3)]
+    renders = db.execute("SELECT COUNT(*) FROM renders").fetchone()[0]
 
     async def fake_process(clip_ids, job_id, first_index, total_clips):
         return len(clip_ids)
@@ -194,7 +195,7 @@ def test_build_stops_for_review_instead_of_rendering(monkeypatch, make_clip, db)
     done = asyncio.run(run())
     assert done.phase == "review" and done.render_id is None
     assert done.current_step == "Ready for your review"
-    assert db.execute("SELECT COUNT(*) FROM renders").fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM renders").fetchone()[0] == renders
     # a build waiting for review is not "running": no device offers to resume it
     active = asyncio.run(ag.job_store.active())
     assert active is None or active.job_id != job.job_id

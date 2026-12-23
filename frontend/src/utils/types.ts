@@ -57,6 +57,8 @@ export interface Project {
 
 export interface ProjectDetail extends Project {
   clips: Clip[];
+  /** Set while the last render is trimming its clips; a new render has to wait for it. */
+  cleanup: { done: number; total: number } | null;
 }
 
 export interface RenderProgress {
@@ -72,6 +74,8 @@ export interface RenderLibraryEntry {
   render_id: number;
   project_id: number;
   project_name: string;
+  /** What the tape is called: its own name, else the project's. */
+  title: string;
   output_url: string;
   /** The same file served as an attachment, so other devices save it. */
   download_url: string;

@@ -6,7 +6,7 @@ from typing import Any
 
 from app.core.config import settings
 from app.core.security import resolve_managed_path
-from app.models.schemas import ClipDB, ClipResponse
+from app.models.schemas import ClipDB, ClipResponse, ProjectDB
 from app.services.titles import now_playing
 
 
@@ -50,6 +50,14 @@ def media_url_for_path(file_path: str) -> str:
         return ""
     relative = path.relative_to(settings.media_dir.resolve())
     return f"/media/{relative.as_posix()}"
+
+
+AI_PROJECT_PREFIX = "AI generated from prompt: "
+
+
+def is_ai_project(project: ProjectDB | None) -> bool:
+    """Built by the AI flow, where every clip starts with a pre-selected range to check."""
+    return bool(project and (project.description or "").startswith(AI_PROJECT_PREFIX))
 
 
 def serialize_clip(clip: ClipDB) -> ClipResponse:

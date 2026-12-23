@@ -10,11 +10,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.config import settings
 from app.core.security import resolve_managed_path
-from app.models.schemas import ClipDB, ClipStatus
-from app.api.clip_utils import remove_clip_analysis, save_clip_analysis
+from app.models.schemas import ClipDB, ClipStatus, ProjectDB
+from app.api.clip_utils import is_ai_project, remove_clip_analysis, save_clip_analysis
 from app.services.youtube import download_video, explain_download_error
 from app.services.audio_analysis import analyze_audio
-from app.services.clip_media import release_source
+from app.services.clip_media import clip_busy_reason, release_source
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/downloads", tags=["downloads"])
@@ -39,6 +39,10 @@ async def start_download(clip_id: int, db: AsyncSession = Depends(get_db)):
     if clip_id in _active_downloads:
         return {"status": "already_downloading", "clip_id": clip_id}
 
+    busy = clip_busy_reason(clip_id)
+    if busy:
+        raise HTTPException(status_code=409, detail=busy)
+
     if clip.file_path:
         # Parts of one compilation share a source: only delete it when nobody else needs it.
         await release_source(db, clip.file_path, clip.id)
@@ -54,6 +58,13 @@ async def start_download(clip_id: int, db: AsyncSession = Depends(get_db)):
     _active_downloads[clip_id] = task
 
     return {"status": "started", "clip_id": clip_id}
+
+
+def cancel_download(clip_id: int) -> None:
+    """Stop a clip's download (it is being deleted), retries included."""
+    task = _active_downloads.pop(clip_id, None)
+    if task:
+        task.cancel()
 
 
 async def _download_and_analyze(clip_id: int, youtube_id: str):
@@ -98,6 +109,13 @@ async def _download_and_analyze(clip_id: int, youtube_id: str):
             clip.duration = float(analysis.get("duration", dl_result.get("duration", 0)) or 0)
             clip.start_time = 0.0
             clip.end_time = 0.0
+            if is_ai_project(await db.get(ProjectDB, clip.project_id)):
+                # Like the AI build's own clips: the suggestion is saved as a draft on the full
+                # source, so a clip downloaded again is not silently left out of the render.
+                start = float(analysis.get("suggested_start", 0) or 0)
+                end = float(analysis.get("suggested_end", 0) or 0)
+                if end > start:
+                    clip.start_time, clip.end_time = start, end
             clip.source_offset = 0.0
             clip.source_height = dl_result.get("height") or 0
             clip.suggested_start = float(analysis.get("suggested_start", 0) or 0)

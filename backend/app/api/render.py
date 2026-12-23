@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -18,9 +19,10 @@ from app.core.security import public_render_url, resolve_managed_path
 from app.core.storage import build_render_output_path
 from app.models.schemas import (
     ProjectDB, ClipDB, RenderDB, RenderLibraryEntry, RenderOptions, RenderRequest, RenderProgress, RenderStatus, ClipStatus,
+    TapeRename,
 )
 from app.services.ffmpeg import REVEAL_SECONDS, RenderPipeline, extract_clip_segment
-from app.services.clip_media import finalize_project_media
+from app.services.clip_media import clips_rendering, finalize_project_media, trims_in_progress
 from app.services.render_settings import load_options, options_for
 from app.services.timeline import build_timeline, describe
 
@@ -32,6 +34,23 @@ _render_progress: dict[int, float] = {}
 _render_tasks: dict[int, asyncio.Task] = {}
 # Whether each active render is using GPU (NVENC) encoding, set once the pipeline probes.
 _render_gpu: dict[int, bool] = {}
+# Projects with a render under way, from the request until its clips are trimmed afterwards.
+# A second render in that window would lose its source files halfway through.
+_busy_projects: set[int] = set()
+# After a render: (clips trimmed so far, clips to trim) per project.
+_cleanup: dict[int, tuple[int, int]] = {}
+
+
+def cleanup_progress(project_id: int) -> dict | None:
+    """The trimming that follows a render, while it runs."""
+    counts = _cleanup.get(project_id)
+    return {"done": counts[0], "total": counts[1]} if counts else None
+
+
+def _release_project(project_id: int) -> None:
+    _busy_projects.discard(project_id)
+    _cleanup.pop(project_id, None)
+    clips_rendering.pop(project_id, None)
 
 
 def _build_output_path(project_name: str, project_id: int, render_id: int) -> Path:
@@ -94,7 +113,25 @@ async def start_render(
     db: AsyncSession = Depends(get_db),
 ):
     """Start rendering a Power Hour video."""
+    if project_id in _busy_projects:
+        detail = (
+            "The last render is still trimming its clips. Try again when that is done."
+            if project_id in _cleanup else "This power hour is already being rendered."
+        )
+        raise HTTPException(status_code=409, detail=detail)
+    _busy_projects.add(project_id)  # before the first await, so two devices can't both start
+    try:
+        return await _start_render(project_id, request, db)
+    except BaseException:
+        _release_project(project_id)
+        raise
+
+
+async def _start_render(project_id: int, request: RenderRequest, db: AsyncSession) -> dict:
     project, ready_clips, skipped_clips = await load_ready_clips(db, project_id)
+    if any(clip.id in trims_in_progress for clip in ready_clips):
+        raise HTTPException(status_code=409, detail="A clip is still being trimmed. Try again in a moment.")
+    clips_rendering[project_id] = {clip.id for clip in ready_clips}
     options = options_for(project, request)
 
     # Create render record
@@ -120,6 +157,8 @@ async def start_render(
     # Start render in background
     task = asyncio.create_task(_run_render(render_id, clip_data, str(output_path), request, project_id, options))
     _render_tasks[render_id] = task
+    # A callback, not the task's own cleanup: a task cancelled before it starts never runs.
+    task.add_done_callback(lambda _: _release_project(project_id))
 
     return {
         "render_id": render_id,
@@ -172,15 +211,24 @@ async def _run_render(
 
             await pipeline.render()
 
+            rendered_ids = clips_rendering.pop(project_id, None)
+            if request.finalize_sources and project_id is not None:
+                # Set before anyone can see the render as complete.
+                _cleanup[project_id] = (0, len(rendered_ids or ()))
             render.status = RenderStatus.COMPLETE
             render.progress = 100.0
             render.completed_at = datetime.utcnow()
             await db.commit()
+            # From here the live progress reads "complete": the tape is done, only trimming is left.
+            _render_progress.pop(render_id, None)
 
             if request.finalize_sources and project_id is not None:
                 # Only after a good render: a failed one leaves every source for a retry.
                 try:
-                    counts = await finalize_project_media(db, project_id, extract=extract_clip_segment)
+                    counts = await finalize_project_media(
+                        db, project_id, extract=extract_clip_segment, clip_ids=rendered_ids,
+                        on_progress=lambda done, total: _cleanup.__setitem__(project_id, (done, total)),
+                    )
                     logger.info("Render %s: trimmed %s clips from their sources (%s failed)",
                                 render_id, counts["trimmed"], counts["failed"])
                 except Exception as exc:
@@ -283,6 +331,7 @@ async def render_library(db: AsyncSession = Depends(get_db)):
                 render_id=render.id,
                 project_id=project.id,
                 project_name=project.name,
+                title=render.title or project.name,
                 output_url=_build_output_url(render.output_path),
                 download_url=f"/api/render/{render.id}/download",
                 size_bytes=resolved.stat().st_size if resolved and resolved.is_file() else 0,
@@ -291,6 +340,25 @@ async def render_library(db: AsyncSession = Depends(get_db)):
             )
         )
     return entries
+
+
+@router.patch("/{render_id}")
+async def rename_tape(render_id: int, body: TapeRename, db: AsyncSession = Depends(get_db)):
+    """Name a finished tape. Only the label changes: the file keeps its name on disk, so a tape
+    that is playing or downloading is not disturbed, and the project keeps its own name."""
+    render = await db.get(RenderDB, render_id)
+    if not render or render.status != RenderStatus.COMPLETE:
+        raise HTTPException(status_code=404, detail="Tape not found")
+    render.title = body.title
+    await db.commit()
+    return {"render_id": render_id, "title": body.title}
+
+
+def _download_name(title: str) -> str:
+    """The tape's name as a file name any system can save ("" when nothing usable is left)."""
+    safe = re.sub(r'[<>:"/\\|?*]+', " ", title)
+    safe = " ".join(safe.split()).strip(". ")
+    return f"{safe}.mp4" if safe else ""
 
 
 @router.get("/{render_id}/download")
@@ -303,7 +371,8 @@ async def download_render(render_id: int, db: AsyncSession = Depends(get_db)):
     resolved = resolve_managed_path(render.output_path, settings.render_dir)
     if not resolved or not resolved.is_file():
         raise HTTPException(status_code=404, detail="The video file for this tape is missing")
-    return FileResponse(resolved, media_type="video/mp4", filename=resolved.name)
+    return FileResponse(resolved, media_type="video/mp4",
+                        filename=_download_name(render.title or "") or resolved.name)
 
 
 @router.websocket("/ws/{render_id}")

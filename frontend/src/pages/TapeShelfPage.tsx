@@ -2,9 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import clsx from "clsx";
-import { Download, Film, FolderOpen, Link2, Play, Smartphone, Trash2, X } from "lucide-react";
+import { Download, Film, FolderOpen, Link2, Pencil, Play, Smartphone, Trash2, X } from "lucide-react";
 import type { RenderLibraryEntry } from "../utils/types";
-import { listRenderedVideos, cancelRender, healthCheck } from "../utils/api";
+import { listRenderedVideos, cancelRender, healthCheck, renameTape } from "../utils/api";
 import StudioPage from "../components/StudioPage";
 import CrtStaticText from "../components/CrtStaticText";
 import { useConfirm } from "../components/ConfirmDialog";
@@ -109,6 +109,10 @@ export default function TapeShelfPage() {
   const insertTimer = useRef<number>();
   const [lan, setLan] = useState<{ host: string; port: number }>({ host: "", port: 5173 });
   // The tape whose link was just copied (or couldn't be), and the link itself.
+  // The name being typed for the tape in hand; null = not renaming.
+  const [draftName, setDraftName] = useState<string | null>(null);
+  const [savingName, setSavingName] = useState(false);
+  const [renameError, setRenameError] = useState("");
   const [shared, setShared] = useState<{ id: number; link: string; copied: boolean } | null>(null);
 
   useEffect(() => {
@@ -116,6 +120,32 @@ export default function TapeShelfPage() {
       .then((health) => setLan({ host: health.lan_host ?? "", port: health.frontend_port ?? 5173 }))
       .catch(() => {});
   }, []);
+
+  // Picking another tape drops a half-typed name.
+  useEffect(() => {
+    setDraftName(null);
+    setRenameError("");
+  }, [selectedId]);
+
+  async function saveName(render: RenderLibraryEntry) {
+    const name = (draftName ?? "").trim();
+    if (!name || savingName) return;
+    if (name === render.title) {
+      setDraftName(null);
+      return;
+    }
+    setSavingName(true);
+    setRenameError("");
+    try {
+      const saved = await renameTape(render.render_id, name);
+      setRenders((prev) => prev.map((r) => (r.render_id === saved.render_id ? { ...r, title: saved.title } : r)));
+      setDraftName(null);
+    } catch (err) {
+      setRenameError(err instanceof Error ? err.message : "Could not rename the tape.");
+    } finally {
+      setSavingName(false);
+    }
+  }
 
   async function copyLink(render: RenderLibraryEntry) {
     const link = shareLink(render.download_url, lan.host, lan.port);
@@ -179,7 +209,7 @@ export default function TapeShelfPage() {
       title: "ERASE TAPE?",
       body: (
         <>
-          The rendered video for <span className="text-magenta-text">{render.project_name}</span> will be deleted
+          The rendered video for <span className="text-magenta-text">{render.title}</span> will be deleted
           from disk. The project and its clips stay, so you can render it again.
         </>
       ),
@@ -291,12 +321,12 @@ export default function TapeShelfPage() {
                           className={clsx("vhs-tape", selectedId === render.render_id && "vhs-tape--selected")}
                           style={{ ["--tape-color" as string]: tapeColor(render) }}
                           aria-pressed={selectedId === render.render_id}
-                          aria-label={`${render.project_name}, tape ${render.render_id}`}
-                          title={render.project_name}
+                          aria-label={`${render.title}, tape ${render.render_id}`}
+                          title={render.title}
                         >
                           <span className="vhs-tape__label">
-                            <span className="vhs-tape__title" style={{ fontSize: spineLabel(render.project_name).fontSize }}>
-                              {spineLabel(render.project_name).text}
+                            <span className="vhs-tape__title" style={{ fontSize: spineLabel(render.title).fontSize }}>
+                              {spineLabel(render.title).text}
                             </span>
                           </span>
                           <span className="vhs-tape__num">#{render.render_id}</span>
@@ -349,13 +379,72 @@ export default function TapeShelfPage() {
                 >
                   <p className="type-label relative z-10 text-lg text-white/80">POWER HOUR STUDIO · VHS</p>
                   <p className="relative z-10 mt-6 break-words font-marker text-3xl leading-tight text-white">
-                    {selected.project_name}
+                    {selected.title}
                   </p>
                   <div className="absolute inset-x-4 bottom-4 z-10 flex items-end justify-between">
                     <span className="type-data text-xs text-white/70">{formatDate(selected.completed_at)}</span>
                     <span className="type-label text-lg text-white/80">#{selected.render_id}</span>
                   </div>
                 </div>
+
+                {draftName === null ? (
+                  <button
+                    onClick={() => setDraftName(selected.title)}
+                    disabled={inserting}
+                    className="crt-action retro-button-ghost inline-flex items-center gap-2 px-4 py-2"
+                    title="Change the name on this tape"
+                  >
+                    <Pencil className="h-4 w-4" />
+                    <span className="crt-action__label type-label" data-text="RENAME">
+                      RENAME
+                    </span>
+                  </button>
+                ) : (
+                  <form
+                    className="w-full"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      void saveName(selected);
+                    }}
+                  >
+                    <label className="type-label text-lg text-phosphor-text/80" htmlFor="tape-name">
+                      TAPE NAME
+                    </label>
+                    <input
+                      id="tape-name"
+                      autoFocus
+                      value={draftName}
+                      maxLength={100}
+                      onChange={(event) => setDraftName(event.target.value)}
+                      onFocus={(event) => event.currentTarget.select()}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") setDraftName(null);
+                      }}
+                      className="retro-input mt-1 w-full px-3 py-2"
+                    />
+                    {renameError ? <p className="type-body mt-2 text-status-error" role="alert">{renameError}</p> : null}
+                    <div className="mt-3 flex gap-3">
+                      <button
+                        type="submit"
+                        disabled={savingName || !draftName.trim()}
+                        className="crt-action retro-button-primary flex-1 px-4 py-2 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <span className="crt-action__label type-label" data-text="SAVE">
+                          SAVE
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDraftName(null)}
+                        className="crt-action retro-button-ghost px-4 py-2"
+                      >
+                        <span className="crt-action__label type-label" data-text="CANCEL">
+                          CANCEL
+                        </span>
+                      </button>
+                    </div>
+                  </form>
+                )}
 
                 <div className="vcr w-full">
                   <div className="flex items-center justify-between gap-3">
@@ -511,7 +600,7 @@ function TapePlayer({
     if (!video) return;
     send({
       render_id: render.render_id,
-      title: render.project_name,
+      title: render.title,
       time: video.currentTime,
       duration: Number.isFinite(video.duration) ? video.duration : 0,
       paused: video.paused,
@@ -545,14 +634,14 @@ function TapePlayer({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={`Now playing ${render.project_name}`}
+        aria-label={`Now playing ${render.title}`}
         className="relative w-full max-w-6xl border border-phosphor/15 bg-[#030608] p-4 shadow-[0_18px_60px_rgba(0,0,0,0.55)] sm:p-5"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between gap-4">
           <div className="min-w-0">
             <p className="type-eyebrow">NOW PLAYING</p>
-            <p className="type-display mt-1 truncate text-3xl text-magenta-light">{render.project_name.toUpperCase()}</p>
+            <p className="type-display mt-1 truncate text-3xl text-magenta-light">{render.title.toUpperCase()}</p>
           </div>
           <button onClick={onClose} className="crt-action retro-button-secondary inline-flex shrink-0 items-center gap-2 px-3 py-2">
             <X className="h-4 w-4" />

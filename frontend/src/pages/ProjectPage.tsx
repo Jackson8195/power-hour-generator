@@ -78,6 +78,13 @@ function messageOf(err: unknown, fallback: string) {
   return err instanceof Error && err.message ? err.message : fallback;
 }
 
+/** Why a render would skip this clip. */
+function leftOutReason(clip: Clip) {
+  if (clip.status === "error") return "download failed";
+  if (clip.status !== "ready") return "still downloading";
+  return "no range picked yet";
+}
+
 function loadChecked(projectId: number): number[] {
   try {
     const stored = JSON.parse(window.localStorage.getItem(CHECKED_KEY + projectId) ?? "[]");
@@ -303,8 +310,9 @@ export default function ProjectPage() {
 
   // Keep in step with the other device (desktop <-> phone): poll while visible, faster while
   // clips are downloading, and catch up as soon as the tab or app comes back to the front.
+  const cleanup = project?.cleanup ?? null;
   const busyClips = Boolean(
-    project?.clips.some((c) => c.status === "pending" || c.status === "downloading" || c.status === "analyzing")
+    cleanup || project?.clips.some((c) => c.status === "pending" || c.status === "downloading" || c.status === "analyzing")
   );
   useEffect(() => {
     const sync = () => {
@@ -339,6 +347,7 @@ export default function ProjectPage() {
         ws.close();
         renderWsRef.current = null;
         setActiveRenderId(null);
+        void loadProject(); // it may be trimming its clips now
       }
     });
     renderWsRef.current = ws;
@@ -668,7 +677,43 @@ export default function ProjectPage() {
       setRenderError("One of your ranges could not be saved. Check the clip marked Not saved, then render again.");
       return;
     }
-    const onSource = sourceClips.length;
+    // Asked fresh: another device, or a save just now, may have changed what goes in.
+    let current: ProjectDetail;
+    try {
+      current = await getProject(projectId);
+    } catch (err) {
+      setRenderError(messageOf(err, "The project could not be loaded. Try again in a moment."));
+      return;
+    }
+    const leftOut = current.clips.filter((c) => c.status !== "ready" || !c.has_selection);
+    if (leftOut.length > 0 && leftOut.length < current.clips.length) {
+      const ok = await confirm({
+        title: `${leftOut.length} CLIP${leftOut.length === 1 ? "" : "S"} WILL BE LEFT OUT`,
+        body: (
+          <>
+            {leftOut.length === 1 ? "This one is" : "These are"} not ready to render:
+            <ul className="mt-3 max-h-56 space-y-1 overflow-y-auto">
+              {leftOut.map((c) => (
+                <li key={c.id}>
+                  <span className="text-magenta-text">
+                    #{current.clips.indexOf(c) + 1} {c.screen_title || c.source_title || "Untitled"}
+                  </span>{" "}
+                  · {leftOutReason(c)}
+                </li>
+              ))}
+            </ul>
+          </>
+        ),
+        confirmLabel: "RENDER WITHOUT",
+        cancelLabel: "FIX FIRST",
+      });
+      if (!ok) {
+        setActiveTab("timeline");
+        setExpandedClipId(leftOut.find((c) => c.status === "ready")?.id ?? null);
+        return;
+      }
+    }
+    const onSource = current.clips.filter((c) => c.status === "ready" && c.has_selection && !isTrimmed(c)).length;
     if (onSource > 0) {
       const ok = await confirm({
         title: "RENDER IT?",
@@ -677,7 +722,7 @@ export default function ProjectPage() {
             {onSource} clip{onSource === 1 ? " is" : "s are"} still on {onSource === 1 ? "its" : "their"} full source
             video. The render uses your ranges as they are now. When it finishes,{" "}
             {onSource === 1 ? "it's trimmed to its range and the full video is" : "they're trimmed to their ranges and the full videos are"}{" "}
-            deleted to free up space. A little footage either side is kept, so you can still nudge the edges.
+            deleted to free up space, which can take a few minutes. A little footage either side is kept, so you can still nudge the edges.
           </>
         ),
         confirmLabel: "RENDER",
@@ -728,6 +773,7 @@ export default function ProjectPage() {
 
   const reviewedClips = project.clips.filter((c) => c.has_selection);
   const rendering = renderProgress?.status === "rendering";
+  const renderLabel = rendering ? "RENDERING" : cleanup ? "TRIMMING CLIPS" : "RENDER VIDEO";
 
   return (
     <StudioPage
@@ -755,13 +801,19 @@ export default function ProjectPage() {
           ) : null}
           <button
             onClick={handleStartRender}
-            disabled={reviewedClips.length === 0 || rendering}
-            title={reviewedClips.length === 0 ? "Save a range on at least one clip first" : undefined}
+            disabled={reviewedClips.length === 0 || rendering || Boolean(cleanup)}
+            title={
+              cleanup
+                ? "The last render is still trimming its clips"
+                : reviewedClips.length === 0
+                  ? "Save a range on at least one clip first"
+                  : undefined
+            }
             className="crt-action retro-button-primary inline-flex items-center justify-center gap-3 px-5 py-3 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            {rendering ? <Spinner className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-            <span className="crt-action__label type-label" data-text={rendering ? "RENDERING" : "RENDER VIDEO"}>
-              {rendering ? "RENDERING" : "RENDER VIDEO"}
+            {rendering || cleanup ? <Spinner className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+            <span className="crt-action__label type-label" data-text={renderLabel}>
+              {renderLabel}
             </span>
           </button>
         </>
@@ -875,7 +927,19 @@ export default function ProjectPage() {
             </div>
           )}
 
-          {sourceClips.length > 0 && !rendering ? (
+          {cleanup && !rendering ? (
+            <div className="osd-notice osd-notice--warn mb-6" role="status">
+              <p className="osd-notice__title">
+                TRIMMING CLIPS {Math.min(cleanup.done + 1, cleanup.total)} OF {cleanup.total}
+              </p>
+              <p className="type-body mt-1 !text-inherit">
+                Your tape is finished and on the shelf. The full videos are being cut down to your ranges to free up
+                space. You can render again when this is done.
+              </p>
+            </div>
+          ) : null}
+
+          {sourceClips.length > 0 && !rendering && !cleanup ? (
             <div className="osd-notice osd-notice--warn mb-6">
               <p className="osd-notice__title">CHECK THE PICKS</p>
               <p className="type-body mt-1 !text-inherit">

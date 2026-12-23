@@ -6,7 +6,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 import httpx
 
@@ -337,13 +337,42 @@ def _rank_search_results(
     )
 
 
+# YouTube often refuses a download (HTTP 403) and allows the very same one seconds later: each
+# try asks for fresh links. Waits between tries, in seconds (about 1.5 minutes in all).
+REFUSED_RETRY_DELAYS = (3, 6, 12, 25, 45)
+_REFUSED_MARKERS = (
+    "http error 403", "http error 500", "http error 502", "http error 503",
+    "did not get any data blocks", "downloaded file is empty",
+)
+
+
+def is_refused_download(error: object) -> bool:
+    """A failure worth trying again right away (not a private, removed or age-restricted video)."""
+    text = str(error).lower()
+    return any(marker in text for marker in _REFUSED_MARKERS)
+
+
+def _remove_partial_files(output_dir: Path, file_stem: str) -> None:
+    """What a stopped download leaves behind: ``stem.f137.mp4.part``, ``stem.f140.m4a``, ..."""
+    for file in output_dir.glob(f"{file_stem}.*"):
+        rest = file.name[len(file_stem):]
+        if re.match(r"\.f\d+", rest) or rest.endswith((".part", ".ytdl", ".temp.mp4")):
+            try:
+                file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 async def download_video(
     youtube_id: str,
     output_dir: Optional[Path] = None,
     quality: Optional[int] = None,
     file_stem: Optional[str] = None,
+    on_retry: Optional[Callable[[int, int], Awaitable[None]]] = None,
 ) -> dict:
-    """Download a YouTube video using yt-dlp.
+    """Download a YouTube video using yt-dlp, trying again when YouTube refuses it.
+
+    ``on_retry(attempt, attempts)`` is called before each new try.
 
     ``file_stem`` names the output file (defaults to the video id). Callers that can
     have several clips of the same video pass a per-clip stem so the clips never
@@ -371,10 +400,23 @@ async def download_video(
         "--no-playlist",
     ]
 
-    returncode, stdout, stderr = await run_process(cmd)
-
-    if returncode != 0:
-        raise RuntimeError(f"yt-dlp failed: {stderr.decode()}")
+    attempts = len(REFUSED_RETRY_DELAYS) + 1
+    try:
+        for attempt in range(1, attempts + 1):
+            returncode, stdout, stderr = await run_process(cmd)
+            if returncode == 0:
+                break
+            error = stderr.decode(errors="replace")
+            if attempt == attempts or not is_refused_download(error):
+                raise RuntimeError(f"yt-dlp failed: {error}")
+            delay = REFUSED_RETRY_DELAYS[attempt - 1]
+            logger.warning("YouTube refused %s (try %d of %d); trying again in %ss",
+                           youtube_id, attempt, attempts, delay)
+            if on_retry is not None:
+                await on_retry(attempt + 1, attempts)
+            await asyncio.sleep(delay)
+    finally:
+        _remove_partial_files(output_dir, file_stem)
 
     json_lines = [l for l in stdout.decode().strip().split("\n") if l.startswith("{")]
     if not json_lines:
@@ -407,7 +449,7 @@ _DOWNLOAD_ERRORS = (
     ("video unavailable", "This video is no longer on YouTube. Pick another upload."),
     ("not a bot", "YouTube is refusing downloads right now. Wait a while, then retry."),
     ("http error 429", "YouTube is refusing downloads right now. Wait a while, then retry."),
-    ("http error 403", "YouTube refused the download. Retry; if it keeps failing, yt-dlp needs an update."),
+    ("http error 403", "YouTube kept refusing this download. Retry in a few minutes, or pick another upload."),
     ("no space left", "The disk is full. Free up some space, then retry."),
 )
 

@@ -19,6 +19,7 @@ from app.models.schemas import (
     ClipStatus,
     ClipUpdate,
 )
+from app.api.downloads import cancel_download
 from app.api.clip_utils import (
     load_clip_analysis,
     media_url_for_path,
@@ -26,14 +27,12 @@ from app.api.clip_utils import (
     serialize_clip,
 )
 from app.services.ffmpeg import extract_clip_segment
-from app.services.clip_media import clip_output_path, is_trimmed, release_source, trim_clip
+from app.services.clip_media import (
+    clip_busy_reason, clip_output_path, is_trimmed, release_source, trim_clip,
+    trims_in_progress as _trims_in_progress,
+)
 
 router = APIRouter(prefix="/api/clips", tags=["clips"])
-
-
-# Clips being trimmed right now. One backend process serves every device, so this in-memory set
-# is enough to stop two devices trimming the same clip at the same moment.
-_trims_in_progress: set[int] = set()
 
 
 def _clip_output_path(clip_id: int, youtube_id: str) -> Path:
@@ -191,6 +190,9 @@ async def commit_selection(
             detail="This clip was already trimmed (maybe on another device). Refresh to see the trimmed clip.",
         )
 
+    if clip_busy_reason(clip.id):
+        raise HTTPException(status_code=409, detail=clip_busy_reason(clip.id))
+
     start_time, end_time = _clamp_range(clip, selection.start_time, selection.end_time)
 
     _trims_in_progress.add(clip.id)
@@ -214,6 +216,8 @@ async def replace_source(clip_id: int, source: ClipReplaceSource, db: AsyncSessi
         raise HTTPException(status_code=404, detail="Clip not found")
     if clip.status in (ClipStatus.DOWNLOADING, ClipStatus.ANALYZING) or clip.id in _trims_in_progress:
         raise HTTPException(status_code=409, detail="This clip is still being processed. Try again in a moment.")
+    if clip_busy_reason(clip.id):
+        raise HTTPException(status_code=409, detail=clip_busy_reason(clip.id))
     await release_source(db, clip.file_path, clip.id)
     remove_clip_analysis(clip.id)
     clip.youtube_id = source.youtube_id
@@ -238,6 +242,10 @@ async def delete_clip(clip_id: int, db: AsyncSession = Depends(get_db)):
 
     if not clip:
         raise HTTPException(status_code=404, detail="Clip not found")
+
+    if clip_busy_reason(clip.id):
+        raise HTTPException(status_code=409, detail=clip_busy_reason(clip.id))
+    cancel_download(clip.id)
 
     # Compilation parts share one source: keep it while another part still uses it.
     await release_source(db, clip.file_path, clip.id)

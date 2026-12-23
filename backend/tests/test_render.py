@@ -215,3 +215,167 @@ def test_song_counter_overlay_renders_with_real_ffmpeg(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert out.stat().st_size > 0
+
+
+def test_renaming_a_tape_changes_its_label_and_download_name_only(client, db, project_id, media_file):
+    video = media_file("renders", "power_hour_test_1.mp4")
+    render_id = db.execute(
+        "INSERT INTO renders (project_id, status, output_path) VALUES (?, 'COMPLETE', ?)", (project_id, str(video))
+    ).lastrowid
+    db.commit()
+
+    def tape():
+        return next(t for t in client.get("/api/render/library").json() if t["render_id"] == render_id)
+
+    before = tape()
+    assert before["title"] == "Test Hour"  # rows from before the column existed have no title
+    assert client.patch(f"/api/render/{render_id}", json={"title": "  Xmas:  Part 1/2 "}).status_code == 200
+    after = tape()
+    assert after == {**before, "title": "Xmas: Part 1/2"} and video.exists()
+    download = client.get(f"/api/render/{render_id}/download")
+    assert download.status_code == 200 and "Xmas%20Part%201%202.mp4" in download.headers["content-disposition"].replace(" ", "%20")
+    for bad in ("   ", "x" * 101):
+        assert client.patch(f"/api/render/{render_id}", json={"title": bad}).status_code == 422
+    assert client.patch("/api/render/99999", json={"title": "x"}).status_code == 404
+
+
+# ─── one render at a time, sources safe until it is done ───
+
+def _source_clip(make_clip, media_file, name, **columns):
+    path = media_file("downloads", f"{name}.mp4")
+    return make_clip(name, **{"file_path": str(path), "duration": 200.0, "status": "READY",
+                              "start_time": 30.0, "end_time": 90.0, **columns}), path
+
+
+def test_no_second_render_until_the_first_has_trimmed_its_clips(client, db, project_id, make_clip, media_file, monkeypatch):
+    """The Christmas bug: a render started during the last one's trimming lost its files."""
+    import threading
+    import time
+    from pathlib import Path
+
+    from app.api import render as render_api
+    from app.services import clip_media
+
+    first, _ = _source_clip(make_clip, media_file, "one")
+    second, _ = _source_clip(make_clip, media_file, "two")
+    left_out, left_out_file = _source_clip(make_clip, media_file, "three", start_time=0.0, end_time=0.0)
+    encoding, trimming = threading.Event(), threading.Event()
+
+    async def wait_for(event):
+        import asyncio
+        while not event.is_set():
+            await asyncio.sleep(0.01)
+
+    async def fake_render(self):
+        self.progress_callback(50.0)
+        await wait_for(encoding)
+
+    async def fake_extract(source_path, output_path, start_time, end_time):
+        await wait_for(trimming)
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(output_path).write_bytes(b"clip")
+
+    monkeypatch.setattr(render_api.RenderPipeline, "render", fake_render)
+    monkeypatch.setattr(render_api, "extract_clip_segment", fake_extract)
+
+    def until(check):
+        for _ in range(500):
+            if check():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def cleanup():
+        return client.get(f"/api/projects/{project_id}").json()["cleanup"]
+
+    try:
+        started = client.post(f"/api/render/{project_id}", json={"finalize_sources": True})
+        assert started.status_code == 200 and started.json()["clips_included"] == 2
+        render_id = started.json()["render_id"]
+
+        # Encoding: no second render, and its clips' files can't be taken away.
+        again = client.post(f"/api/render/{project_id}", json={})
+        assert again.status_code == 409 and "already being rendered" in again.json()["detail"]
+        assert client.delete(f"/api/clips/{first}").status_code == 409
+        assert client.post(f"/api/clips/{first}/commit", json={"start_time": 30, "end_time": 90}).status_code == 409
+        assert client.post(f"/api/downloads/{first}/start").status_code == 409
+        # A clip that is not in it can still be worked on.
+        assert client.patch(f"/api/clips/{left_out}", json={"start_time": 10, "end_time": 70}).status_code == 200
+
+        encoding.set()
+        assert until(lambda: cleanup() is not None)
+        assert client.get(f"/api/render/{render_id}/status").json()["status"] == "complete"
+        assert until(lambda: render_id not in render_api._render_progress)
+        with client.websocket_connect(f"/api/render/ws/{render_id}") as live:
+            assert live.receive_json()["status"] == "complete"  # not "rendering" until trimming ends
+        assert cleanup()["total"] == 2
+        blocked = client.post(f"/api/render/{project_id}", json={})
+        assert blocked.status_code == 409 and "still trimming" in blocked.json()["detail"]
+    finally:
+        encoding.set()
+        trimming.set()
+    assert until(lambda: project_id not in render_api._busy_projects)
+    assert cleanup() is None and not clip_media.clips_rendering and not clip_media.trims_in_progress
+
+    paths = {r["id"]: Path(r["file_path"]).parent.name for r in db.execute("SELECT id, file_path FROM clips")}
+    assert paths[first] == paths[second] == "clips"
+    # Given a range after the render began, so it was not on the tape: its full video stays.
+    assert paths[left_out] == "downloads" and left_out_file.exists()
+    after = client.post(f"/api/render/{project_id}", json={})
+    assert after.status_code == 200
+    assert until(lambda: project_id not in render_api._busy_projects)
+
+
+def test_a_render_that_cannot_start_does_not_block_the_next(client, project_id):
+    for _ in range(2):
+        assert client.post(f"/api/render/{project_id}", json={}).status_code == 400
+
+
+def test_trimming_after_a_render_survives_a_clip_deleted_meanwhile(client, db, project_id, make_clip, media_file):
+    import asyncio
+    from pathlib import Path
+
+    from app.core.database import async_session
+    from app.services import clip_media
+
+    clips = [_source_clip(make_clip, media_file, f"gone{i}")[0] for i in range(3)]
+
+    async def extract(source_path, output_path, start_time, end_time):
+        if db.execute("SELECT 1 FROM clips WHERE id = ?", (clips[1],)).fetchone():
+            db.execute("DELETE FROM clips WHERE id IN (?, ?)", (clips[0], clips[1]))  # one mid-trim, one before its turn
+            db.commit()
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(output_path).write_bytes(b"clip")
+
+    async def run():
+        async with async_session() as session:
+            return await clip_media.finalize_project_media(session, project_id, extract=extract)
+
+    assert asyncio.run(run()) == {"trimmed": 1, "failed": 1}
+    left = [Path(r["file_path"]).parent.name for r in db.execute("SELECT file_path FROM clips WHERE project_id = ?", (project_id,))]
+    assert left == ["clips"]
+
+
+def test_downloads_come_back_with_a_pick_in_ai_projects_only(client, db, make_clip, media_file, monkeypatch):
+    import asyncio
+
+    from app.api import downloads
+
+    source = media_file("downloads", "again.mp4")
+
+    async def download(youtube_id, file_stem):
+        return {"file_path": str(source), "duration": 200}
+
+    async def analyze(path, **_):
+        return {"waveform": [0.5], "duration": 200.0, "suggested_start": 40.0, "suggested_end": 100.0}
+
+    monkeypatch.setattr(downloads, "download_video", download)
+    monkeypatch.setattr(downloads, "analyze_audio", analyze)
+    ranges = {}
+    for description in ("", "AI generated from prompt: xmas"):
+        pid = client.post("/api/projects/", json={"name": "p", "description": description}).json()["id"]
+        clip_id = make_clip("again", project_id=pid)
+        asyncio.run(downloads._download_and_analyze(clip_id, "again"))
+        row = db.execute("SELECT start_time, end_time, status FROM clips WHERE id = ?", (clip_id,)).fetchone()
+        ranges[description[:2]] = tuple(row)
+    assert ranges == {"": (0.0, 0.0, "READY"), "AI": (40.0, 100.0, "READY")}

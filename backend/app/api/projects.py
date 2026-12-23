@@ -7,6 +7,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.changeover import delete_changeover_media_files
 from app.api.previews import cancel_preview, delete_preview_files
+from app.api.render import cleanup_progress
 from app.services.render_settings import load_options, save_options
 from app.services.intro import delete_intro_files
 from app.api.clip_utils import remove_clip_analysis, serialize_clip
@@ -75,6 +76,7 @@ async def get_project(project_id: int, db: AsyncSession = Depends(get_db)):
     detail = ProjectDetail.model_validate(project)
     detail.clips = [serialize_clip(clip) for clip in sorted(project.clips, key=lambda c: c.position)]
     detail.clip_count = len(detail.clips)
+    detail.cleanup = cleanup_progress(project_id)
     return detail
 
 

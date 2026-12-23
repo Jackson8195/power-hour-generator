@@ -31,7 +31,7 @@ def test_dns_failure_is_a_network_error():
 def test_download_retries_through_an_outage(monkeypatch, no_sleep):
     calls = []
 
-    async def flaky_download(youtube_id, file_stem):
+    async def flaky_download(youtube_id, file_stem, **_):
         calls.append(youtube_id)
         if len(calls) < 3:
             raise RuntimeError(DNS_ERROR)
@@ -50,7 +50,7 @@ def test_download_retries_through_an_outage(monkeypatch, no_sleep):
 
 
 def test_non_network_errors_fail_immediately(monkeypatch, no_sleep):
-    async def gone(youtube_id, file_stem):
+    async def gone(youtube_id, file_stem, **_):
         raise RuntimeError("yt-dlp failed: ERROR: Video unavailable")
 
     monkeypatch.setattr(ag, "download_video", gone)
@@ -60,13 +60,96 @@ def test_non_network_errors_fail_immediately(monkeypatch, no_sleep):
 
 
 def test_gives_up_after_the_last_retry(monkeypatch, no_sleep):
-    async def down(youtube_id, file_stem):
+    async def down(youtube_id, file_stem, **_):
         raise RuntimeError(DNS_ERROR)
 
     monkeypatch.setattr(ag, "download_video", down)
     with pytest.raises(RuntimeError, match="name resolution"):
         asyncio.run(ag._download_with_network_retry("abc", "abc_1"))
     assert no_sleep == list(ag.NETWORK_RETRY_DELAYS)
+
+
+REFUSED = b"ERROR: unable to download video data: HTTP Error 403: Forbidden"
+
+
+def _fake_ytdlp(monkeypatch, tmp_path, results):
+    """yt-dlp answering with ``results`` in turn (error bytes, or None = success)."""
+    from app.services import youtube
+
+    calls, waits = [], []
+
+    async def run(cmd, cwd=None):
+        error = results[len(calls)]
+        calls.append(cmd)
+        (tmp_path / "vid_1.f137.mp4.part").write_bytes(b"half")
+        if error:
+            return 1, b"", error
+        (tmp_path / "vid_1.mp4").write_bytes(b"video")
+        return 0, b'{"duration": 10, "title": "t", "channel": "c"}\n', b""
+
+    async def sleep(delay):
+        waits.append(delay)
+
+    monkeypatch.setattr(youtube, "run_process", run)
+    monkeypatch.setattr(youtube.asyncio, "sleep", sleep)
+    return youtube, calls, waits
+
+
+def test_a_refused_download_is_tried_again(monkeypatch, tmp_path):
+    youtube, calls, waits = _fake_ytdlp(monkeypatch, tmp_path, [REFUSED, REFUSED, None])
+    (tmp_path / "vid_12.f137.mp4.part").write_bytes(b"another clip's download")
+    notices = []
+
+    async def on_retry(attempt, attempts):
+        notices.append((attempt, attempts))
+
+    asyncio.run(youtube.download_video("vid", output_dir=tmp_path, file_stem="vid_1", on_retry=on_retry))
+    assert len(calls) == 3 and waits == list(youtube.REFUSED_RETRY_DELAYS[:2])
+    assert notices == [(2, 6), (3, 6)]
+    # Half-finished pieces go, the video and other clips' downloads stay.
+    assert sorted(f.name for f in tmp_path.iterdir()) == ["vid_1.mp4", "vid_12.f137.mp4.part"]
+
+
+def test_a_refused_download_gives_up_in_the_end(monkeypatch, tmp_path):
+    youtube, calls, waits = _fake_ytdlp(monkeypatch, tmp_path, [REFUSED] * 6)
+    with pytest.raises(RuntimeError, match="403"):
+        asyncio.run(youtube.download_video("vid", output_dir=tmp_path, file_stem="vid_1"))
+    assert len(calls) == 6 and waits == list(youtube.REFUSED_RETRY_DELAYS)
+    assert not list(tmp_path.iterdir())
+
+
+def test_an_age_restricted_video_is_not_tried_again(monkeypatch, tmp_path):
+    youtube, calls, waits = _fake_ytdlp(monkeypatch, tmp_path, [b"ERROR: Sign in to confirm your age"])
+    with pytest.raises(RuntimeError, match="age"):
+        asyncio.run(youtube.download_video("vid", output_dir=tmp_path, file_stem="vid_1"))
+    assert len(calls) == 1 and waits == []
+
+
+def test_the_build_gives_refused_clips_a_second_round(client, db, make_clip, project_id, monkeypatch):
+    refused = ag.explain_download_error("http error 403")
+    good, unlucky, adult = make_clip("good1"), make_clip("unlucky1"), make_clip("adult1")
+    rounds = []
+
+    async def process(clip_ids, job_id, first_index, total_clips):
+        clip_id = clip_ids[0]
+        rounds.append(clip_id)
+        failed = {unlucky: refused, adult: ag.explain_download_error("confirm your age")}
+        ok = clip_id == good or (clip_id == unlucky and rounds.count(unlucky) == 2)
+        db.execute("UPDATE clips SET status = ?, error_message = ? WHERE id = ?",
+                   ("READY" if ok else "ERROR", "" if ok else failed[clip_id], clip_id))
+        db.commit()
+        return int(ok)
+
+    monkeypatch.setattr(ag, "auto_process_source", process)
+
+    async def run():
+        job = await ag.create_auto_generate_job(project_id, 3)
+        await ag.start_auto_process_queue(job.job_id, project_id, [good, unlucky, adult])
+        return await ag.job_store.get(job.job_id)
+
+    job = asyncio.run(run())
+    assert rounds == [good, unlucky, adult, unlucky]
+    assert job.phase == "review" and "1 clips failed" in job.current_step
 
 
 def test_render_needs_most_of_the_playlist():

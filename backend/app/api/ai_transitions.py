@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.clip_utils import AI_PROJECT_PREFIX
 from app.core.database import async_session, get_db
 from app.models.schemas import ChangoverClipDB, ProjectDB, RenderDB
 from app.services import ai_transitions as ait
@@ -24,7 +25,7 @@ router = APIRouter(prefix="/api/ai-transitions", tags=["ai-transitions"])
 
 # Hold references so fire-and-forget tasks aren't garbage-collected mid-run.
 _tasks: set[asyncio.Task] = set()
-_PROMPT_PREFIX = "AI generated from prompt: "
+_PROMPT_PREFIX = AI_PROJECT_PREFIX
 
 
 def _spawn(coro) -> None:

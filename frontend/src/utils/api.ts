@@ -451,6 +451,10 @@ export async function listRenderedVideos(): Promise<RenderLibraryEntry[]> {
   return request("/api/render/library");
 }
 
+export async function renameTape(renderId: number, title: string): Promise<{ render_id: number; title: string }> {
+  return request(`/api/render/${renderId}`, { method: "PATCH", body: JSON.stringify({ title }) });
+}
+
 export async function getActiveRender(
   projectId: number
 ): Promise<{ render_id: number; status: string } | null> {

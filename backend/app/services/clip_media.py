@@ -5,7 +5,7 @@ from, so every source removal goes through ``release_source``.
 """
 
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Iterable, Optional
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +21,21 @@ from app.services.audio_analysis import slice_analysis
 HANDLE_SECONDS = 15.0
 
 Extractor = Callable[..., Awaitable[object]]
+
+# One backend process serves every device, so in-memory bookkeeping is enough.
+# Clips being trimmed right now, by the user or after a render.
+trims_in_progress: set[int] = set()
+# Clips a render is reading right now, per project.
+clips_rendering: dict[int, set[int]] = {}
+
+
+def clip_busy_reason(clip_id: int) -> str:
+    """Why this clip's file must not be deleted or replaced right now ("" when it may be)."""
+    if clip_id in trims_in_progress:
+        return "This clip is being trimmed. Try again in a moment."
+    if any(clip_id in clip_ids for clip_ids in clips_rendering.values()):
+        return "This clip is being rendered. Wait for the render to finish, or cancel it."
+    return ""
 
 
 def clip_output_path(clip_id: int, youtube_id: str) -> Path:
@@ -83,23 +98,39 @@ async def trim_clip(db: AsyncSession, clip: ClipDB, start: float, end: float, ex
         remove_clip_analysis(clip.id)
 
 
-async def finalize_project_media(db: AsyncSession, project_id: int, extract: Extractor) -> dict:
+async def finalize_project_media(
+    db: AsyncSession,
+    project_id: int,
+    extract: Extractor,
+    clip_ids: Optional[Iterable[int]] = None,
+    on_progress: Optional[Callable[[int, int], None]] = None,
+) -> dict:
     """After a successful render: trim every clip still on its full source to its saved range,
     release those sources, and drop the AI transitions' kept source videos.
 
-    Each clip is independent: one that fails keeps its source (and can still be re-rendered).
-    Returns counts for the log."""
+    ``clip_ids`` limits it to the clips that were in the render (one left out keeps its full
+    video). ``on_progress(done, total)`` follows along. The user may keep editing meanwhile, so
+    each clip is read again just before its turn. Each clip is independent: one that fails keeps
+    its source (and can still be re-rendered). Returns counts for the log."""
     from app.models.schemas import ChangoverClipDB, ClipStatus  # local: keep import graph small
 
-    clips = (
-        await db.execute(
-            select(ClipDB).where(ClipDB.project_id == project_id, ClipDB.status == ClipStatus.READY)
+    def on_source(clip: Optional[ClipDB]) -> bool:
+        return bool(
+            clip and clip.status == ClipStatus.READY and clip.file_path
+            and not is_trimmed(clip.file_path) and clip.end_time > clip.start_time
         )
-    ).scalars().all()
+
+    clips = (await db.execute(select(ClipDB).where(ClipDB.project_id == project_id))).scalars().all()
+    wanted = None if clip_ids is None else set(clip_ids)
+    todo = [clip.id for clip in clips if on_source(clip) and (wanted is None or clip.id in wanted)]
     trimmed = failed = 0
-    for clip in clips:
-        if not clip.file_path or is_trimmed(clip.file_path) or clip.end_time <= clip.start_time:
-            continue
+    for done, clip_id in enumerate(todo):
+        if on_progress:
+            on_progress(done, len(todo))
+        clip = await db.get(ClipDB, clip_id, populate_existing=True)
+        if not on_source(clip) or clip_id in trims_in_progress:
+            continue  # deleted, swapped or trimmed by hand since
+        trims_in_progress.add(clip_id)
         try:
             await trim_clip(db, clip, clip.start_time, clip.end_time, extract)
             await db.commit()
@@ -107,7 +138,10 @@ async def finalize_project_media(db: AsyncSession, project_id: int, extract: Ext
         except Exception:
             # trim_clip changes nothing until ffmpeg has succeeded, so the clip simply keeps
             # its source and range and can still be rendered again.
+            await db.rollback()
             failed += 1
+        finally:
+            trims_in_progress.discard(clip_id)
 
     rows = (
         await db.execute(

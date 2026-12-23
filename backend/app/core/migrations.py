@@ -54,6 +54,7 @@ ADDED_COLUMNS = [
     (CHANGEOVER_TABLE, "style", "TEXT DEFAULT ''"),
     ("projects", "render_settings", "TEXT DEFAULT ''"),
     ("renders", "timeline", "TEXT DEFAULT ''"),
+    ("renders", "title", "VARCHAR(100) DEFAULT ''"),
     ("clips", "display_title", "VARCHAR(120) DEFAULT ''"),
     ("clips", "display_artist", "VARCHAR(120) DEFAULT ''"),
     ("clips", "source_height", "INTEGER DEFAULT 0"),
